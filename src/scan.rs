@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -9,10 +10,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use rayon::ThreadPool;
 
 use crate::config::Config;
 use crate::discovery::{
-    Candidate, Category, Exclusions, Findings, Note, Progress, Project, Selection, Walker,
+    Candidate, Category, Exclusions, Expected, Findings, Note, Progress, Project, Selection, Walker,
 };
 use crate::fs_safety::{self, device, resolve_existing};
 use crate::technology::Technology;
@@ -50,68 +52,171 @@ pub struct ScanResult {
     pub skipped: Vec<Note>,
 }
 
-/// Runs a read-only scan.
+/// A validated scan scope: root, filters, rules and worker pool.
 ///
-/// # Errors
-///
-/// Fails for an invalid root or an invalid project or exclusion selection. Unreadable entries
-/// below the root are reported in the result instead.
-pub fn scan(request: &ScanRequest, config: &Config, progress: &Progress) -> Result<ScanResult> {
-    let started = Instant::now();
-    let root = fs_safety::resolve_root(&request.root)?;
-    let mut issues = Vec::new();
-    let excluded = resolve_exclusions(&root, request, config, &mut issues)?;
-    let selection = Selection {
-        languages: request.languages.clone(),
-        projects: resolve_projects(&root, &request.projects)?,
-        disabled: config.rules.disabled.clone(),
-    };
-    let walker = Walker {
-        root: &root,
-        root_device: device(&fs::metadata(&root)?),
-        custom_rules: &config.custom_rules,
-        selection: &selection,
-        excluded: &excluded,
-        measure: request.measure,
-        progress,
-        findings: Mutex::new(Findings { issues, ..Findings::default() }),
-    };
-    let jobs = request
-        .jobs
-        .or(config.scan.jobs)
-        .or_else(|| thread::available_parallelism().ok())
-        .map_or(1, NonZeroUsize::get);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(jobs)
-        .stack_size(WORKER_STACK_BYTES)
-        .build()
-        .context("cannot start filesystem workers")?;
-    let totals = pool.install(|| walker.walk());
-    let mut found = walker.findings.into_inner().unwrap_or_else(PoisonError::into_inner);
+/// Cleanup keeps the scanner so that it can verify candidates again under identical conditions.
+#[derive(Debug)]
+pub struct Scanner<'a> {
+    root: PathBuf,
+    root_device: u64,
+    config: &'a Config,
+    selection: Selection,
+    excluded: Exclusions,
+    /// Problems with the request itself, such as exclusions that match nothing.
+    request_issues: Vec<Note>,
+    measure: bool,
+    pool: ThreadPool,
+}
 
-    for path in &selection.projects {
-        if !found.projects.iter().any(|project| &project.path == path) {
-            bail!("no project was detected at '{}'", path_for_message(path));
+/// Result of verifying a candidate again.
+#[derive(Debug)]
+pub enum Verification {
+    /// Still the same directory, with the same classification. Carries current measurements.
+    Confirmed(Candidate),
+    /// No longer exists.
+    Gone,
+    /// Must be left alone, with the reason.
+    Changed(String),
+}
+
+impl<'a> Scanner<'a> {
+    /// Validates a request.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid root or an invalid project or exclusion selection.
+    pub fn new(request: &ScanRequest, config: &'a Config) -> Result<Self> {
+        let root = fs_safety::resolve_root(&request.root)?;
+        let mut request_issues = Vec::new();
+        let excluded = resolve_exclusions(&root, request, config, &mut request_issues)?;
+        let selection = Selection {
+            languages: request.languages.clone(),
+            projects: resolve_projects(&root, &request.projects)?,
+            disabled: config.rules.disabled.clone(),
+        };
+        let jobs = request
+            .jobs
+            .or(config.scan.jobs)
+            .or_else(|| thread::available_parallelism().ok())
+            .map_or(1, NonZeroUsize::get);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(jobs)
+            .stack_size(WORKER_STACK_BYTES)
+            .build()
+            .context("cannot start filesystem workers")?;
+        let root_device = device(&fs::metadata(&root)?);
+        let measure = request.measure;
+        Ok(Self { root, root_device, config, selection, excluded, request_issues, measure, pool })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The bounded worker pool, shared with cleanup.
+    pub fn pool(&self) -> &ThreadPool {
+        &self.pool
+    }
+
+    fn walker<'w>(
+        &'w self,
+        selection: &'w Selection,
+        measure: bool,
+        progress: &'w Progress,
+    ) -> Walker<'w> {
+        Walker {
+            root: &self.root,
+            root_device: self.root_device,
+            custom_rules: &self.config.custom_rules,
+            selection,
+            excluded: &self.excluded,
+            measure,
+            progress,
+            findings: Mutex::default(),
         }
     }
-    found.projects.retain(|project| selection.includes(project));
-    found.projects.sort_by(|a, b| a.path.cmp(&b.path));
-    found.candidates.sort_by(|a, b| a.path.cmp(&b.path));
-    for notes in [&mut found.issues, &mut found.skipped] {
-        notes.sort_by(|a, b| (&a.path, &a.message).cmp(&(&b.path, &b.message)));
+
+    /// Runs the read-only scan.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a selected project was not detected. Unreadable entries below the root are
+    /// reported in the result instead.
+    pub fn scan(&self, progress: &Progress) -> Result<ScanResult> {
+        let started = Instant::now();
+        let walker = self.walker(&self.selection, self.measure, progress);
+        let totals = self.pool.install(|| walker.walk());
+        let mut found = into_findings(walker);
+        for path in &self.selection.projects {
+            if !found.projects.iter().any(|project| &project.path == path) {
+                bail!("no project was detected at '{}'", path_for_message(path));
+            }
+        }
+        found.issues.extend(self.request_issues.iter().cloned());
+        found.projects.retain(|project| self.selection.includes(project));
+        found.projects.sort_by(|a, b| a.path.cmp(&b.path));
+        found.candidates.sort_by(|a, b| a.path.cmp(&b.path));
+        for notes in [&mut found.issues, &mut found.skipped] {
+            notes.sort_by(|a, b| (&a.path, &a.message).cmp(&(&b.path, &b.message)));
+        }
+        Ok(ScanResult {
+            complete: !found.issues.iter().any(|issue| issue.category == Category::Access),
+            root: self.root.clone(),
+            duration: started.elapsed(),
+            bytes: totals.bytes,
+            files: totals.files,
+            directories: totals.directories,
+            projects: found.projects,
+            candidates: found.candidates,
+            issues: found.issues,
+            skipped: found.skipped,
+        })
     }
-    Ok(ScanResult {
-        complete: !found.issues.iter().any(|issue| issue.category == Category::Access),
-        root,
-        duration: started.elapsed(),
-        bytes: totals.bytes,
-        files: totals.files,
-        directories: totals.directories,
-        projects: found.projects,
-        candidates: found.candidates,
-        issues: found.issues,
-        skipped: found.skipped,
-    })
+
+    /// Checks containment, type, identity, evidence and contents of one expected candidate, using
+    /// the same code as the scan. Never looks for other candidates.
+    pub fn verify(&self, expected: &Expected) -> Verification {
+        match fs::symlink_metadata(&expected.path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Verification::Gone,
+            Err(error) => return Verification::Changed(error.to_string()),
+            Ok(_) => {}
+        }
+        // Select only this artifact, so that it is judged on its own.
+        let selection = Selection {
+            languages: vec![expected.technology],
+            projects: vec![expected.project.clone()],
+            disabled: self.config.rules.disabled.clone(),
+        };
+        let progress = Progress::default();
+        let walker = self.walker(&selection, true, &progress);
+        if let Err(error) = walker.revisit(&expected.path) {
+            return Verification::Changed(error.to_string());
+        }
+        let found = into_findings(walker);
+        match found.candidates.into_iter().find(|current| current.path == expected.path) {
+            Some(current) if current.identity != expected.identity => {
+                Verification::Changed("was replaced by another directory since the scan".into())
+            }
+            Some(current) if current.expected() != *expected => {
+                Verification::Changed("is classified differently than during the scan".into())
+            }
+            Some(current) => Verification::Confirmed(current),
+            None => {
+                let notes = found.skipped.into_iter().chain(found.issues);
+                let reason = notes
+                    .filter(|note| note.path.starts_with(&expected.path))
+                    .find(|note| note.category != Category::Link);
+                Verification::Changed(reason.map_or_else(
+                    || "is no longer a recognized artifact".into(),
+                    |note| format!("is no longer eligible: {}", note.message),
+                ))
+            }
+        }
+    }
+}
+
+fn into_findings(walker: Walker<'_>) -> Findings {
+    walker.findings.into_inner().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn path_for_message(path: &Path) -> String {

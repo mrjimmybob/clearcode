@@ -2,13 +2,17 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::path::Path;
 
 use anyhow::Result;
 use comfy_table::{CellAlignment, Table, presets};
 use serde::Serialize;
 
+use crate::cleanup::{Outcome, Status};
 use crate::discovery::{Candidate, Category, Note, Project};
-use crate::fs_safety::display_path;
+use crate::fs_safety::{display_path, strip_verbatim};
+use crate::native::Plan;
+use crate::plan::LoadedPlan;
 use crate::scan::ScanResult;
 use crate::technology::Technology;
 
@@ -166,6 +170,39 @@ impl ScanReport {
         writeln!(out, "\nScan {state} in {seconds:.1}s. No files removed.")
     }
 
+    /// Writes the list of directories that direct cleanup selects.
+    pub fn write_cleanup_preview(&self, out: &mut dyn Write, verbose: bool) -> io::Result<()> {
+        writeln!(out, "Root: {}\n", self.root)?;
+        let mut candidates: Vec<_> = self.candidates.iter().collect();
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.bytes));
+        for candidate in candidates {
+            let evidence = candidate.reasons.last().map_or("", String::as_str);
+            let technology = candidate.technology.label();
+            let size = size(candidate.bytes);
+            writeln!(out, "{size:>10}  {}  [{technology}; {evidence}]", candidate.path)?;
+            if verbose {
+                writeln!(out, "{:>10}  owner: {}", "", candidate.project)?;
+                writeln!(out, "{:>10}  evidence: {}", "", candidate.reasons.join("; "))?;
+            }
+        }
+        if verbose {
+            writeln!(out, "\nSkipped paths:")?;
+            for note in &self.skipped {
+                writeln!(out, "  {}  [{}]", note.path, note.message)?;
+            }
+        }
+        let totals = &self.totals;
+        let partial = if self.complete { "" } else { " (partial: some paths were unreadable)" };
+        writeln!(
+            out,
+            "\nSelected: {} directories, {} files, {}{partial}",
+            count(totals.candidates),
+            count(totals.candidate_files),
+            size(totals.candidate_bytes)
+        )?;
+        writeln!(out, "Preview only. No files removed.")
+    }
+
     fn write_technologies(&self, out: &mut dyn Write) -> io::Result<()> {
         // Projects per technology, then additive candidate totals by primary technology.
         let mut rows: BTreeMap<Technology, [u64; 4]> = BTreeMap::new();
@@ -279,6 +316,16 @@ impl ProjectsReport {
     }
 }
 
+/// Prints why candidates of a plan are not authorized.
+pub fn print_refusals(refusals: &[String]) {
+    for refusal in refusals.iter().take(ISSUE_LIMIT) {
+        eprintln!("refused: {refusal}");
+    }
+    if refusals.len() > ISSUE_LIMIT {
+        eprintln!("refused: {} more not shown", refusals.len() - ISSUE_LIMIT);
+    }
+}
+
 /// Prints issues to stderr, abbreviated unless `verbose` is set.
 pub fn print_issues(issues: &[NoteEntry], verbose: bool) {
     let limit = if verbose { usize::MAX } else { ISSUE_LIMIT };
@@ -288,6 +335,91 @@ pub fn print_issues(issues: &[NoteEntry], verbose: bool) {
     if issues.len() > limit {
         eprintln!("warning: {} more issues not shown", issues.len() - limit);
     }
+}
+
+/// Writes what an applied plan is about to remove.
+pub fn write_plan(out: &mut dyn Write, plan: &LoadedPlan) -> io::Result<()> {
+    writeln!(out, "Plan from {} for {}", plan.generated_at, plain(&plan.root))?;
+    for candidate in &plan.candidates {
+        writeln!(out, "  {}", plain(&candidate.path))?;
+    }
+    writeln!(
+        out,
+        "Planned: {} directories, {} when planned",
+        count(plan.candidates.len() as u64),
+        size(plan.bytes)
+    )?;
+    writeln!(out, "Removing permanently. Later builds may need network access to restore them.\n")
+}
+
+/// Writes the results of direct cleanup.
+pub fn write_outcomes(out: &mut dyn Write, outcomes: &[Outcome], verbose: bool) -> io::Result<()> {
+    for outcome in outcomes {
+        if verbose || matches!(outcome.status, Status::Failed | Status::Skipped) {
+            write_outcome(out, outcome)?;
+        }
+    }
+    write_summary(out, outcomes)
+}
+
+/// Writes the commands that native cleanup selects.
+pub fn write_native_preview(out: &mut dyn Write, plan: &Plan<'_>) -> io::Result<()> {
+    for operation in &plan.operations {
+        writeln!(out, "{}: {}", operation.technology.label(), operation.directory)?;
+        for invocation in &operation.invocations {
+            writeln!(out, "  run: {}", invocation.display())?;
+        }
+        for candidate in &operation.candidates {
+            writeln!(out, "  for: {} ({})", plain(&candidate.path), size(candidate.bytes))?;
+        }
+    }
+    if !plan.unsupported.is_empty() {
+        writeln!(out, "\nNot cleaned by native commands:")?;
+        for (candidate, reason) in &plan.unsupported {
+            writeln!(out, "  {}  [{reason}]", plain(&candidate.path))?;
+        }
+    }
+    writeln!(
+        out,
+        "\nPreview only. Running native commands is disabled in this version, because they can run \
+         project-defined code and change files beyond the listed directories."
+    )
+}
+
+fn write_outcome(out: &mut dyn Write, outcome: &Outcome) -> io::Result<()> {
+    let status = match outcome.status {
+        Status::Done => "done",
+        Status::AlreadyGone => "already gone",
+        Status::Skipped => "skipped",
+        Status::Failed => "FAILED",
+    };
+    writeln!(out, "{status}: {}", plain(&outcome.path))?;
+    for line in outcome.messages.iter().flat_map(|message| message.lines()) {
+        writeln!(out, "  {line}")?;
+    }
+    Ok(())
+}
+
+fn write_summary(out: &mut dyn Write, outcomes: &[Outcome]) -> io::Result<()> {
+    let number =
+        |status| count(outcomes.iter().filter(|outcome| outcome.status == status).count() as u64);
+    writeln!(
+        out,
+        "\nRemoved: {} | Failed: {} | Skipped: {} | Already gone: {}",
+        number(Status::Done),
+        number(Status::Failed),
+        number(Status::Skipped),
+        number(Status::AlreadyGone)
+    )?;
+    let known: u64 = outcomes.iter().filter_map(|outcome| outcome.reclaimed).sum();
+    let is_exact = outcomes.iter().all(|outcome| outcome.reclaimed.is_some());
+    let note = if is_exact { "" } else { " or more (some results could not be measured)" };
+    writeln!(out, "Reclaimed: {}{note}", size(known))
+}
+
+/// Path text for messages about paths already checked to be valid UTF-8.
+fn plain(path: &Path) -> String {
+    strip_verbatim(&path.to_string_lossy())
 }
 
 fn convert<T, U>(items: &[T], convert: impl Fn(&T) -> Result<U>) -> Result<Vec<U>> {
@@ -306,7 +438,7 @@ fn project_entry(project: &Project) -> Result<ProjectEntry> {
 }
 
 fn candidate_entry(candidate: &Candidate) -> Result<CandidateEntry> {
-    let primary = &candidate.matches[candidate.primary];
+    let primary = candidate.primary();
     let mut technologies: Vec<_> = candidate.matches.iter().map(|m| m.technology).collect();
     technologies.sort_unstable();
     technologies.dedup();

@@ -19,6 +19,7 @@ use crate::technology::Technology;
 pub struct Config {
     pub scan: ScanConfig,
     pub rules: RulesConfig,
+    pub safety: SafetyConfig,
     pub custom_rules: Vec<CustomRule>,
 }
 
@@ -28,6 +29,14 @@ pub struct Config {
 pub struct ScanConfig {
     pub exclude: Vec<PathBuf>,
     pub jobs: Option<NonZeroUsize>,
+}
+
+/// The `[safety]` table.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SafetyConfig {
+    /// Absolute directories below which cleanup may be applied. Empty disables cleanup.
+    pub allowed_roots: Vec<PathBuf>,
 }
 
 /// The `[rules]` table.
@@ -78,6 +87,12 @@ impl Config {
     /// Parses and validates configuration text.
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text.trim_start_matches('\u{feff}'))?;
+        for root in &config.safety.allowed_roots {
+            let has_parent = root.components().any(|c| matches!(c, Component::ParentDir));
+            if !root.is_absolute() || has_parent {
+                bail!("allowed root '{}' must be an absolute path without '..'", root.display());
+            }
+        }
         let mut ids = HashSet::new();
         for rule in &config.custom_rules {
             if !ids.insert(rule.id.as_str()) {
@@ -174,6 +189,11 @@ mod tests {
             "unknown = 1",
             "[scan]\njobs = 0",
             "[rules]\ndisabled = ['cobol']",
+            "[safety]\nallowed_roots = ['dev']",
+            "[safety]\nallowed_roots = ['']",
+            "[safety]\nallowed_roots = ['/work/../home']",
+            "[safety]\nallowed_roots = ['C:/work/../Users']",
+            "[safety]\nallow_everything = true",
             &format!("{RULE}directories=['../x']"),
             &format!("{RULE}directories=['/x']"),
             &format!("{RULE}directories=['.']"),

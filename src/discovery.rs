@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::CustomRule;
-use crate::fs_safety::{EntryKind, Listing, is_git_metadata, same_name};
+use crate::fs_safety::{EntryKind, Identity, Listing, is_git_metadata, same_name};
 use crate::rules::{self, RuleMatch, has_extension};
 use crate::technology::Technology;
 
@@ -72,12 +72,43 @@ impl Frame<'_> {
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub path: PathBuf,
+    /// Identity at scan time, compared again before removal.
+    pub identity: Identity,
     /// Every matching rule.
     pub matches: Vec<RuleMatch>,
     /// Index into `matches` of the most specific selected rule.
     pub primary: usize,
     pub bytes: u64,
     pub files: u64,
+}
+
+impl Candidate {
+    /// The most specific selected rule match.
+    pub fn primary(&self) -> &RuleMatch {
+        &self.matches[self.primary]
+    }
+
+    /// What has to hold for this candidate to be removed later.
+    pub fn expected(&self) -> Expected {
+        let primary = self.primary();
+        Expected {
+            path: self.path.clone(),
+            project: primary.owner.path.clone(),
+            technology: primary.technology,
+            artifact: primary.artifact.clone(),
+            identity: self.identity,
+        }
+    }
+}
+
+/// A previously found candidate that has to be verified before it is removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    pub path: PathBuf,
+    pub project: PathBuf,
+    pub technology: Technology,
+    pub artifact: String,
+    pub identity: Identity,
 }
 
 /// A path that was left out or left alone on purpose, or a problem met during the scan.
@@ -102,6 +133,8 @@ pub enum Category {
     Link,
     Excluded,
     FilesystemBoundary,
+    /// A Windows reparse point that is neither a symbolic link nor a junction.
+    ReparsePoint,
     /// An artifact that must not be removed because of what it contains.
     Protected,
     /// A rule almost matched.
@@ -121,13 +154,18 @@ impl Selection {
     fn selects(&self, found: &RuleMatch) -> bool {
         (found.custom || !self.disabled.contains(&found.technology))
             && (self.languages.is_empty() || self.languages.contains(&found.technology))
-            && (self.projects.is_empty() || self.projects.contains(&found.owner.path))
+            && self.covers(&found.owner)
+    }
+
+    /// Whether the project is a selected project or nested below one.
+    fn covers(&self, project: &Project) -> bool {
+        self.projects.is_empty() || self.projects.iter().any(|root| project.path.starts_with(root))
     }
 
     /// Whether a project belongs in filtered project lists.
     pub fn includes(&self, project: &Project) -> bool {
         (self.languages.is_empty() || self.languages.iter().any(|t| project.has(*t)))
-            && (self.projects.is_empty() || self.projects.contains(&project.path))
+            && self.covers(project)
     }
 }
 
@@ -232,15 +270,18 @@ impl Walker<'_> {
                 return tree;
             }
         };
-        let mut region = outer;
-        let mut matches = Vec::new();
-        if let Some(parent) = parent.filter(|_| outer != Region::Candidate) {
-            (region, matches) = self.classify(&path, &listing, parent, outer);
-            if region != Region::Source && !self.measure {
-                return Subtree { directories: 1, ..Subtree::default() };
+        let (region, matches) = match parent {
+            Some(parent) if outer != Region::Candidate => {
+                self.classify(&path, &listing, parent, outer)
             }
+            _ => (outer, Vec::new()),
+        };
+        if region != Region::Source && !self.measure {
+            return Subtree { directories: 1, ..Subtree::default() };
         }
 
+        // Taken before the contents are inspected, so a later replacement cannot go unnoticed.
+        let identity = (region != outer).then(|| Identity::of(&path));
         let project = (region == Region::Source).then(|| self.detect(&path, &listing)).flatten();
         let (tree, children) = self.inspect_entries(&path, &listing, region);
         self.progress.directories.fetch_add(1, Ordering::Relaxed);
@@ -254,10 +295,48 @@ impl Walker<'_> {
             .reduce(Subtree::default, Subtree::merge);
         let tree = tree.merge(below);
 
-        if region != outer {
-            self.finish_artifact(path, region, matches, &tree);
+        if let Some(identity) = identity {
+            self.finish_artifact(path, identity, region, matches, &tree);
         }
         tree
+    }
+
+    /// Examines a single directory below the root exactly as a full walk would, by replaying the
+    /// decisions made in each of its ancestors. Returns false if it can no longer be reached.
+    pub fn revisit(&self, target: &Path) -> io::Result<bool> {
+        let Ok(relative) = target.strip_prefix(self.root) else { return Ok(false) };
+        let names: Vec<&OsStr> = relative.iter().collect();
+        self.follow(self.root.to_path_buf(), &names, None, Region::Source)
+    }
+
+    fn follow(
+        &self,
+        path: PathBuf,
+        names: &[&OsStr],
+        parent: Option<&Frame<'_>>,
+        outer: Region,
+    ) -> io::Result<bool> {
+        let Some((next, rest)) = names.split_first() else {
+            self.visit(path, parent, outer);
+            return Ok(true);
+        };
+        let listing = Listing::read(&path, false)?;
+        let region = match parent {
+            Some(parent) => self.classify(&path, &listing, parent, outer).0,
+            None => outer,
+        };
+        let is_open = listing.entries.iter().any(|entry| {
+            entry.name == *next && entry.kind == EntryKind::Dir && entry.device == self.root_device
+        });
+        let is_blocked = region == Region::Candidate
+            || is_git_metadata(next)
+            || self.excluded.names_in(&path).iter().any(|name| name == next);
+        if !is_open || is_blocked {
+            return Ok(false);
+        }
+        let project = (region == Region::Source).then(|| self.detect(&path, &listing)).flatten();
+        let frame = Frame { listing: &listing, project, parent };
+        self.follow(path.join(next), rest, Some(&frame), region)
     }
 
     /// Decides how a directory is treated, recording near misses.
@@ -304,6 +383,7 @@ impl Walker<'_> {
     ) -> (Subtree, Vec<OsString>) {
         let mut tree = Subtree { directories: 1, ..Subtree::default() };
         let mut children = Vec::new();
+        let mut boundaries = Vec::new();
         for (path, error) in &listing.errors {
             self.access_issue(path, error);
             tree.flag(path.clone(), "cannot be read");
@@ -332,16 +412,25 @@ impl Walker<'_> {
                         tree.links += 1;
                         note(&entry.name, Category::Link, "link or reparse point, not followed");
                     }
-                    EntryKind::Dir if entry.device != self.root_device => {
+                    EntryKind::UnknownReparse => {
                         let path = path.join(&entry.name);
-                        let message = "mount point of another filesystem".to_owned();
-                        self.skip(path.clone(), Category::FilesystemBoundary, message);
-                        tree.flag(path, "is on another filesystem");
+                        let message = "unknown reparse point type, not inspected".to_owned();
+                        self.skip(path.clone(), Category::ReparsePoint, message);
+                        tree.flag(path, "is an unknown reparse point");
+                    }
+                    EntryKind::MountPoint => boundaries.push(path.join(&entry.name)),
+                    EntryKind::Dir if entry.device != self.root_device => {
+                        boundaries.push(path.join(&entry.name));
                     }
                     EntryKind::Dir => children.push(entry.name.clone()),
                     EntryKind::Other => {}
                 }
             }
+        }
+        for path in boundaries {
+            let message = "mount point of another filesystem".to_owned();
+            self.skip(path.clone(), Category::FilesystemBoundary, message);
+            tree.flag(path, "is on another filesystem");
         }
         (tree, children)
     }
@@ -350,6 +439,7 @@ impl Walker<'_> {
     fn finish_artifact(
         &self,
         path: PathBuf,
+        identity: io::Result<Identity>,
         region: Region,
         mut matches: Vec<RuleMatch>,
         tree: &Subtree,
@@ -371,9 +461,14 @@ impl Walker<'_> {
             self.skip(path, Category::Protected, message);
             return;
         }
+        let identity = match identity {
+            Ok(identity) => identity,
+            Err(error) => return self.access_issue(&path, &error),
+        };
         matches.sort_by_key(RuleMatch::precedence);
         let primary = matches.iter().position(|m| self.selection.selects(m)).unwrap_or(0);
-        let candidate = Candidate { path, matches, primary, bytes: tree.bytes, files: tree.files };
+        let (bytes, files) = (tree.bytes, tree.files);
+        let candidate = Candidate { path, identity, matches, primary, bytes, files };
         self.record(|findings| findings.candidates.push(candidate));
     }
 

@@ -2,7 +2,7 @@
 
 ## 1. Purpose
 
-Build a cross-platform Rust CLI that discovers software projects, identifies reproducible build artifacts and dependency caches, measures their disk usage, and optionally removes them. The same discovery results must be exportable as exclusions for file-based backups, including Windows Robocopy.
+Build a cross-platform Rust CLI that discovers software projects, identifies reproducible build artifacts and dependency caches, measures their disk usage, and optionally removes them through a reviewed, saved plan. The same discovery results must be exportable as exclusions for file-based backups, including Windows Robocopy.
 
 The tool must work on a directory containing many unrelated and nested projects, as well as on a single project. Projects may be old, incomplete, uncommitted, or lack Git repositories. Scanning and direct cleanup must not require the corresponding compilers, SDKs or package managers.
 
@@ -18,6 +18,7 @@ Use subcommands and typed arguments, with useful `--help` output. Paths containi
 clearcode scan [PATH] [OPTIONS]
 clearcode projects [PATH] [OPTIONS]
 clearcode clean [PATH] [OPTIONS]
+clearcode apply FILE [OPTIONS]
 clearcode exclusions [PATH] [OPTIONS]
 ```
 
@@ -25,11 +26,13 @@ PATH defaults to the current working directory. Running without a subcommand dis
 
 ### Common options
 
+These apply to `scan`, `projects`, `clean` and `exclusions`.
+
 | Option | Behaviour |
 |---|---|
 | `--config PATH` | Load an explicit TOML configuration file. |
 | `--language LANGUAGE` | Restrict project/artifact selection to a technology; repeatable. |
-| `--project PATH` | Restrict selection to a detected project at this path, beneath the scan root; repeatable. |
+| `--project PATH` | Restrict selection to the detected project at this path, beneath the scan root, and all projects nested below it; repeatable. Selecting a .NET solution therefore includes its constituent projects in subdirectories. Resolved against the working directory, then against the scan root. |
 | `--exclude PATH` | Skip a subtree, relative to the scan root or absolute; repeatable. |
 | `--jobs N` | Maximum parallel filesystem workers; positive integer. Default: available parallelism. |
 | `--no-progress` | Disable transient terminal progress output. |
@@ -67,28 +70,46 @@ Support `--format text|json` (default text). This command need not measure indiv
 
 ### 2.3 clean
 
-Without `--apply`, show a cleanup preview with candidate paths, reasons, estimated bytes and totals. No filesystem changes.
+Preview cleanup, with candidate paths, reasons, estimated bytes and totals. This command never removes anything and has no option to do so.
 
 ```text
 clearcode clean .
-clearcode clean . --dry-run
-clearcode clean . --language rust --apply
-clearcode clean . --project ./SomeApp --apply
-clearcode clean . --language dotnet --method native --apply
+clearcode clean . --language rust --save-plan plan.json
+clearcode clean . --method native
 ```
 
 Additional options:
 
-- `--dry-run`: explicit preview; mutually exclusive with `--apply`.
-- `--apply`: explicitly enable cleanup.
-- `--method direct|native`: default direct.
-- `--verbose`: detailed per-candidate output.
+- `--save-plan FILE`: save exactly the previewed candidates as a JSON cleanup plan (section 2.4). Write it atomically and replace an existing file only if that is a cleanup plan. Refuse to save when an explicit exclusion matches nothing, because a mistyped exclusion must not lead to removing what it was meant to protect.
+- `--method direct|native`: default direct. Native is preview only (section 6) and cannot be saved as a plan.
+- `--verbose`: detailed per-candidate output and skipped paths.
 
-Direct mode deletes classified directories using Rust filesystem operations. No child processes are required. Native mode invokes supported build-tool cleanup commands, as described in section 6.
+Candidates in protected locations (section 5.2) are listed as skipped and never enter a plan. Say when the current configuration would not permit applying the plan.
 
-An applied cleanup prints successful, failed and skipped operations, plus actual measured reclaimed logical size where determinable. Do not silently fall back from native cleanup to direct deletion.
+### 2.4 apply
 
-### 2.4 exclusions
+Execute a saved cleanup plan. This is the only destructive command.
+
+```text
+clearcode apply plan.json --config cleanup.toml
+```
+
+Options: `--config PATH`, `--jobs N`, `--verbose`.
+
+A plan is JSON with `kind: "clearcode-cleanup-plan"`, `schema_version`, `generated_at` (RFC 3339, UTC), the absolute scan `root`, the scan's `complete` flag, absolute `exclusions`, and `candidates`. Each candidate has its absolute `path`, owning `project`, `technology`, `artifact`, detection `reasons`, filesystem `identity` (volume, file number and creation time where recorded), `bytes` and `files`.
+
+Order of operations:
+
+1. Load the configuration and validate all allowed roots (section 5.1).
+2. Validate the plan. It is untrusted input and grants no permission. Reject unknown fields, unsupported versions, paths that are not normalized absolute paths, candidates outside the scan root or their project, and overlapping candidates.
+3. Check every candidate against the protected locations and allowed roots. If one fails, refuse the whole plan and remove nothing.
+4. Print the plan. Then, for each candidate, verify it again (section 5.3) and remove it directly.
+
+Never discover additional candidates. Artifacts created after planning are ignored.
+
+Print successful, failed and skipped candidates and the measured reclaimed logical size where determinable. A plan can be applied again: candidates that no longer exist are reported as already gone.
+
+### 2.5 exclusions
 
 Export the non-overlapping candidate directories selected by the same scanner. This command never deletes anything or runs a backup.
 
@@ -111,7 +132,7 @@ Formats:
 
 Robocopy has practical command-line size limits. Warn if the fragment is too long for normal Windows command invocation (use a conservative 8,000 UTF-16 code-unit threshold); still allow the path-list/JSON formats for a caller that splits the backup by independent source subtrees. Never silently truncate, switch to directory-name-wide exclusions or suggest multiple mirror passes on the same destination with different exclusions.
 
-For incomplete scans, return nonzero and do not emit a plain-path or Robocopy fragment that could be mistaken for a complete result. JSON may include partial results with an explicit incomplete flag. For file exports, do not replace an existing output on a failed scan or export; write the successful result via a temporary file in the same directory.
+For incomplete scans, return nonzero and do not emit a plain-path or Robocopy fragment that could be mistaken for a complete result. JSON on stdout may include partial results with an explicit incomplete flag; no format writes a file from an incomplete scan. For file exports, do not replace an existing output on a failed scan or export; write the successful result via a temporary file in the same directory.
 
 ## 3. Discovery and classification
 
@@ -161,30 +182,67 @@ Java projects are detected through Maven and Gradle; JavaScript/TypeScript throu
 
 Check manifest contents as data where necessary (e.g. JSON dependencies, CMake preset build paths). Do not execute manifests or project scripts during discovery. Malformed or unreadable manifests that are required for an advanced rule disable that rule and produce an issue rather than broadening matches.
 
-Only consider project-local outputs by default. Custom output directories, environment-specific paths, external caches and unusual build layouts are not inferred by executing tooling. Use custom rules for them within the scan root.
+Only consider project-local outputs by default. Custom output directories, environment-specific paths, external caches and unusual build layouts are not inferred by executing tooling. Use custom rules for them within the scan root. Copies of third-party source code count as projects like any other. Protect installed toolchains such as emsdk with configured exclusions; do not hardcode them.
 
-Unrecognized or insufficiently evidenced directories remain untouched. In verbose output, explain skipped ambiguous candidates when a rule almost matches.
+Unrecognized or insufficiently evidenced directories remain untouched, including empty ones. In verbose output, explain skipped ambiguous candidates when a rule almost matches.
 
 ## 5. Filesystem safety
 
-These requirements apply to direct cleanup, scans and exclusion exports.
+Read-only commands are not restricted to particular locations. Destructive operations need both of the following, which are independent of each other, and then verification of every candidate.
 
-- Validate that the requested root exists and is a directory. Reject a filesystem/volume root as a cleanup root. Resolve the supplied root once; never operate outside it.
-- Do not traverse or delete directory symlinks, junctions, mount points crossing into another filesystem/volume, or Windows reparse points. Inspect entries without following links. Include skipped paths in reports. Do not follow file symlinks when measuring.
+### 5.1 Allowed roots
+
+Destructive operations require a configuration that lists the permitted roots:
+
+```toml
+[safety]
+allowed_roots = []
+```
+
+- An empty or absent list disables destructive operations. There is no command-line override and no built-in path.
+- Any number of roots may be listed. They must be absolute paths without parent traversal.
+- Resolve and validate all of them before any destructive operation. A root that is missing, not a directory, or that is, contains or lies inside a protected location is an error that disables the whole operation.
+- Every candidate must be strictly inside an allowed root. Never delete the allowed root itself.
+
+### 5.2 Protected locations
+
+Regardless of the allowed roots, reject cleanup of:
+
+- Filesystem and volume roots.
+- User home directories and their ancestors.
+- Windows system directories.
+- Program Files directories.
+- AppData and equivalent application installation or data locations: ProgramData, Windows Apps, XDG directories, standard Unix system directories, and hidden directories directly inside a home directory.
+- Git metadata.
+
+Determine these from the operating system at run time. Environment variables may add protected locations but not remove any. Recognize AppData, Program Files and similar names on any volume, so that foreign or mounted Windows volumes are covered. If home directories cannot be determined, refuse.
+
+Development directories inside a home directory are eligible when an allowed root lists them explicitly and they are outside the locations above.
+
+Prevent bypasses through symbolic links, junctions, mount points, path aliases and parent traversal: compare resolved paths by component, require the candidate's resolved path to equal its planned path and to be on the volume of its allowed root, and reject mounts between the allowed root and the candidate or inside the candidate, including Linux bind mounts.
+
+### 5.3 Scanning and removal
+
+- Validate that the requested root exists and is a directory. Resolve the supplied root once; never operate outside it.
+- Do not traverse directory symlinks, junctions, mount points crossing into another filesystem/volume, or Windows reparse points. Inspect entries without following links. Include skipped paths in reports. Do not follow file symlinks when measuring.
+- Symbolic links and junctions inside a confirmed artifact may be removed with it. Remove the link itself; never follow it or modify its target. A candidate that contains a mount point or a reparse point of unknown type is skipped.
 - Never delete the scan root, a project root, a directory containing a nested project repository, or Git metadata. Protect any `.git` directory or file (including worktree/submodule markers) anywhere in a candidate. If found within a candidate, skip the entire candidate. Do not run Git commands or require Git-tracked-file checks. Do not use `.gitignore` as evidence that deletion is safe.
-- Do not delete a candidate containing an explicitly excluded path, inaccessible subtree or a linked/reparse entry that makes recursive deletion unsafe.
+- Do not delete a candidate containing an explicitly excluded path or an inaccessible subtree.
 - Keep absolute paths and verify component-aware containment; string-prefix comparisons are insufficient.
-- Recheck candidate identity, type, evidence and containment immediately before deletion. If changed since scanning, skip and report it. Use link-safe recursive removal; avoid following links encountered during deletion. Handle concurrent filesystem changes as failures or skips rather than claiming success.
-- Direct cleanup must not forcibly clear permissions, terminate processes, elevate privileges or take ownership of files. Report access errors, open handles and failed removals.
-- No deletion, directory creation, config generation or tool execution during a scan or dry run.
-- Direct cleanup is permanent. Print the selected paths and a concise warning that generated artifacts may be needed for later offline builds. The explicit `--apply` flag is the single opt-in; no additional mandatory confirmation dialogs.
-- Project and artifact filters apply to deletion, native cleanup selection and exclusion output consistently.
+- Immediately before deletion, recheck candidate identity, type, owner, evidence, contents and containment with the same rules as the scan. If changed since planning, skip and report it. A changed size alone is not a reason to skip. Use link-safe recursive removal. Handle concurrent filesystem changes as failures or skips rather than claiming success.
+- Remove a candidate's top-level files last, so that a partially removed artifact is still recognized and can be finished later.
+- Direct cleanup must not change permissions, terminate processes, elevate privileges or take ownership of files. Report access errors, open handles and failed removals.
+- No deletion, directory creation, config generation or tool execution during a scan or preview. The only files written are those named by `--output` and `--save-plan`.
+- Direct cleanup is permanent. Print the selected paths and a concise warning that generated artifacts may be needed for later offline builds. Applying a saved plan under a configuration that allows its location is the opt-in; no additional confirmation dialogs.
+- Project and artifact filters apply to cleanup plans, native previews and exclusion output consistently.
 
 Do not attempt to automatically classify secrets, user assets or source files as disposable. Users may have manually altered generated outputs: the preview exists so they can exclude such directories. The tool does not guarantee every classified artifact is reproducible.
 
 ## 6. Native cleanup
 
-Native cleanup is optional, invoked only via `clean --method native --apply`. It can execute build scripts and modify files according to project configuration. Treat it as a trusted-project operation, not a sandbox.
+**Execution is disabled.** Build tools can run project-defined scripts and operate outside the validated candidate paths, which section 5 cannot prevent. Until commands can be isolated, `clean --method native` only shows what would run, and no command line option executes it. The implementation is retained and described below; enabling it is a separate decision.
+
+Native cleanup can execute build scripts and modify files according to project configuration. Treat it as a trusted-project operation, not a sandbox.
 
 Implement native adapters for common tools:
 
@@ -198,9 +256,9 @@ Implement native adapters for common tools:
 | Dart/Flutter | `flutter clean` (Flutter projects only) | Project root |
 | Zig, Go, JS/TS, Python, Elixir, Haskell, Gleam and other cases without a suitable implemented adapter | Report native cleanup unsupported; use direct mode instead. | — |
 
-Support a native preview showing command and working directory without executing it. Use installed executables from PATH; if absent, report the failure. No implicit downloads, package-manager installs, wrapper execution or shell commands assembled from manifest text. Capture exit code and diagnostic output.
+Support a native preview showing command and working directory without executing it. On execution, use installed executables from PATH; if absent, report the failure. No implicit downloads, package-manager installs, wrapper execution or shell commands assembled from manifest text. Capture exit code and diagnostic output.
 
-Run one command per appropriate project/build root. Do not invoke native cleanup for a project that has no selected candidate or whose relevant candidate scope includes protected/excluded paths. Resolve an effective local Cargo target directory explicitly; for tools with configured output paths that cannot be safely determined, warn that native commands can exceed the direct-mode candidate scope and skip when known outputs are outside the selected root. Do not claim native commands enforce the discovery/deletion boundary; they can execute project-defined code. Native mode is not used to generate backup exclusions.
+Run one command per appropriate project/build root. Do not invoke native cleanup for a project that has no selected candidate or whose relevant candidate scope includes protected/excluded paths. Resolve an effective local Cargo target directory explicitly; for tools with configured output paths that cannot be safely determined, warn that native commands can exceed the direct-mode candidate scope and skip when known outputs are outside the selected root. Skip CMake build directories whose cache was generated for another location, because their clean target would act there. Do not claim native commands enforce the discovery/deletion boundary; they can execute project-defined code. Native mode is not used to generate backup exclusions.
 
 Re-scan affected candidates after native operations and report remaining artifacts. A successful native command does not mean all disposable data has been removed. For example, `dotnet clean` may retain directories or outputs for other configurations.
 
@@ -291,19 +349,20 @@ Define serializable Rust structures with a stable `schema_version: 1`. Scan outp
     }
   ],
   "breakdown": [],
-  "issues": []
+  "issues": [],
+  "skipped": []
 }
 ```
 
-The example shows the field shape; populate breakdown entries grouped by technology and artifact with bytes, files and candidate count. Issues have path, category and message. Project and exclusion commands use the applicable subset of this structure with their own totals where appropriate. Sort project and candidate arrays deterministically by path. Preserve native path representations on the filesystem; if a path cannot be represented losslessly in UTF-8, flag it as an issue and fail the corresponding text/JSON export rather than use a destructive lossy path.
+The example shows the field shape; populate breakdown entries grouped by technology and artifact with bytes, files and candidate count. Issues have path, category and message. `skipped` has the same shape and lists paths that were intentionally left out, such as links, Git metadata, exclusions, protected artifacts and near misses, so that they are not confused with errors. `projects_by_technology` maps identifiers to project counts. Project and exclusion commands use the applicable subset of this structure with their own totals where appropriate. Sort project and candidate arrays deterministically by path. Preserve native path representations on the filesystem; if a path cannot be represented losslessly in UTF-8, flag it as an issue and fail the corresponding text/JSON export rather than use a destructive lossy path.
 
 ### 7.4 Exit codes
 
 - `0`: completed successfully, including zero candidates.
-- `1`: fatal error (invalid root, unreadable configuration, output failure, unexpected error).
-- `2`: partial operation, filesystem access errors, failed cleanup or incomplete export; CLI parser errors may also use 2.
+- `1`: fatal error (invalid root, unreadable configuration, output failure, missing authorization, invalid or refused plan, unexpected error).
+- `2`: partial operation, filesystem access errors, failed or skipped candidates when applying a plan, or incomplete export; CLI parser errors may also use 2.
 
-Explicit exclusions, normal protected metadata and expected link skips are not errors by themselves. Distinguish intentional skips from incomplete measurement caused by access or other unexpected errors. A dry run uses the same eligibility checks as direct cleanup.
+Explicit exclusions, normal protected metadata and expected link skips are not errors by themselves. Distinguish intentional skips from incomplete measurement caused by access or other unexpected errors. A preview uses the same eligibility checks as direct cleanup.
 
 ## 8. Configuration
 
@@ -327,6 +386,9 @@ jobs = 8
 [rules]
 disabled = ["python", "gradle"]
 
+[safety]
+allowed_roots = []
+
 [[custom_rules]]
 id = "internal-cmake-output"
 language = "cpp"
@@ -347,6 +409,7 @@ Configuration semantics:
 - `scan.exclude`: paths relative to invocation's scan root or absolute; additive with CLI exclusions.
 - `scan.jobs`: default worker count; explicit CLI value wins.
 - `rules.disabled`: suppress built-in artifact rules for specified technology identifiers without preventing project discovery.
+- `safety.allowed_roots`: directories below which `apply` may remove artifacts (section 5.1). Literal absolute paths; no variables or `~`.
 - `custom_rules`: add project-local artifact rules. Unique id; technology identifier from section 4; one or more root-relative marker filenames/globs (any match); one or more literal project-relative directory paths; optional required entries within each candidate (all must exist).
 - Reject absolute directory names, parent traversal components and invalid glob syntax in custom rules. Custom rules cannot weaken filesystem or Git metadata protections. A custom rule without required entries represents the user's explicit classification based on its marker and exact path.
 - Unknown fields, invalid values and duplicate rule IDs should produce actionable errors.
@@ -378,8 +441,12 @@ src/
   discovery.rs     project traversal and markers
   rules.rs         built-in and custom artifact classification
   scan.rs          candidate selection and byte/file accounting
-  cleanup.rs       direct removal and native adapters
-  report.rs        tables, JSON, exclusions
+  plan.rs          saved cleanup plans
+  authorization.rs allowed roots and protected locations
+  cleanup.rs       direct removal
+  native.rs        native adapters (preview only)
+  exclusions.rs    backup exclusion formats
+  report.rs        tables, JSON
   fs_safety.rs     path validation, links and containment
 ```
 
@@ -396,17 +463,32 @@ Include unit and temporary-directory integration tests covering:
 - Ordinary source directories named `bin`, `target`, `build` and `dist` preserved when evidence is absent.
 - Hidden files, custom exclusions and configuration precedence.
 - Git metadata, nested repositories, directory links/reparse points, inaccessible paths and changed candidate identity.
-- Dry-run makes no changes; applied direct cleanup removes only the expected test artifacts and preserves project manifests/source.
+- Previews make no changes; applying a plan removes only the planned test artifacts and preserves project manifests/source.
+- Missing configuration, allowed-root validation, protected locations, invalid and edited plans, altered candidates, and escapes through links, junctions and mounts.
+- A cleanup started by mistake in a home directory, which must be harmless.
 - Byte and count aggregation, empty scans and partial errors.
 - Windows/Unix paths, spaces, Unicode and Robocopy quoting/empty/large outputs.
 - Native adapter argument generation, preview, missing executable, failed command and remaining-artifact reporting. Use fake test executables or test command construction rather than requiring all compilers/SDKs.
+
+### 10.1 Destructive tests
+
+Tests that remove files run only in a disposable environment without writable access to the host's personal directories or projects: a container or VM for Linux; Windows Sandbox or a disposable VM for Windows. Never run them on a live host, not even against temporary or development directories.
+
+- They are ignored by default and panic before creating anything unless such an environment is detected.
+- Each test creates its own temporary directory, projects and configuration. The configuration allows only that directory and is passed explicitly. Tests never inherit the user's configuration.
+- They use the production executable, which has no test mode or bypass.
+- Scripts use explicit absolute paths and stop at once if creating or validating a fixture fails.
+
+`scripts/test-linux-isolated.sh` and `scripts/test-windows-sandbox.ps1` implement this.
+
+### 10.2 Delivery
 
 Test Windows and Linux behaviour on the respective platforms when available; document any platform tests not run.
 
 Deliver:
 
 - Compiling Rust project with `Cargo.toml`, `Cargo.lock` and source files.
-- Tests runnable with `cargo test`.
+- Tests runnable with `cargo test`, which runs only non-destructive tests.
 - README with installation (`cargo install --path .`), CLI examples, configuration, cleanup limitations and backup export usage.
 
-Run `cargo fmt`, `cargo clippy` and `cargo test` before delivery. Implement scanner/project discovery and reporting first, then direct/native cleanup and exclusion export. The first real dataset should be scanned and previewed before any applied cleanup.
+Run `cargo fmt`, `cargo clippy` and `cargo test` before delivery. Implement scanner/project discovery and reporting first, then direct/native cleanup and exclusion export. Use real datasets only for scanning, previews and planning. Only the user authorizes and applies cleanup of real projects.

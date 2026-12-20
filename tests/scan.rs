@@ -1,109 +1,11 @@
 //! End-to-end tests of the read-only commands against temporary project trees.
 
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
+use common::{Fixture, allow_listing, deny_listing, link_directory};
 use serde_json::Value;
-use tempfile::TempDir;
-
-/// A scan root plus an isolated user configuration directory.
-struct Fixture {
-    temp: TempDir,
-}
-
-impl Fixture {
-    /// Creates the listed files. A trailing `/` creates an empty directory instead.
-    fn new(paths: &[&str]) -> Self {
-        let temp = tempfile::tempdir().expect("temporary directory");
-        let fixture = Self { temp };
-        fs::create_dir(fixture.root()).expect("root");
-        for path in paths {
-            fixture.write(path, "x");
-        }
-        fixture
-    }
-
-    fn root(&self) -> PathBuf {
-        self.temp.path().join("my projects ñ")
-    }
-
-    fn write(&self, path: &str, content: &str) {
-        let target = self.root().join(path);
-        if path.ends_with('/') {
-            fs::create_dir_all(target).expect("directory");
-            return;
-        }
-        fs::create_dir_all(target.parent().expect("parent")).expect("directory");
-        let content = match (content, path.rsplit('/').next()) {
-            ("x", Some("package.json" | "CMakePresets.json")) => "{}",
-            _ => content,
-        };
-        fs::write(target, content).expect("file");
-    }
-
-    fn user_config(&self, content: &str) {
-        let directory = self.temp.path().join("config").join("clearcode");
-        fs::create_dir_all(&directory).expect("directory");
-        fs::write(directory.join("config.toml"), content).expect("configuration");
-    }
-
-    fn run(&self, args: &[&str]) -> Output {
-        let config = self.temp.path().join("config");
-        Command::new(env!("CARGO_BIN_EXE_clearcode"))
-            .args(args)
-            .current_dir(self.root())
-            .env("APPDATA", &config)
-            .env("XDG_CONFIG_HOME", &config)
-            .output()
-            .expect("clearcode runs")
-    }
-
-    fn json(&self, args: &[&str], code: i32) -> Value {
-        let output = self.run(&[args, &["--format", "json"]].concat());
-        let errors = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(code), "{errors}");
-        serde_json::from_slice(&output.stdout).expect("JSON output")
-    }
-
-    fn scan(&self, args: &[&str]) -> Value {
-        self.json(&[&["scan"], args].concat(), 0)
-    }
-
-    /// Converts reported absolute paths to root-relative ones with forward slashes.
-    fn relative(&self, report: &Value, list: &str) -> Vec<String> {
-        let root = report["root"].as_str().expect("root");
-        let items = report[list].as_array().expect("array").iter();
-        items
-            .map(|item| {
-                let path = Path::new(item["path"].as_str().expect("path"));
-                let relative = path.strip_prefix(root).expect("beneath root");
-                relative.to_str().expect("UTF-8").replace('\\', "/")
-            })
-            .collect()
-    }
-
-    fn candidates(&self, args: &[&str]) -> Vec<String> {
-        self.relative(&self.scan(args), "candidates")
-    }
-
-    fn snapshot(&self) -> Vec<(PathBuf, u64)> {
-        fn visit(path: &Path, found: &mut Vec<(PathBuf, u64)>) {
-            for entry in fs::read_dir(path).expect("directory") {
-                let entry = entry.expect("entry");
-                let metadata = entry.metadata().expect("metadata");
-                found.push((entry.path(), metadata.len()));
-                if metadata.is_dir() {
-                    visit(&entry.path(), found);
-                }
-            }
-        }
-        let mut found = Vec::new();
-        visit(self.temp.path(), &mut found);
-        found.sort();
-        found
-    }
-}
 
 fn skip_messages(report: &Value, category: &str) -> Vec<String> {
     let notes = report["skipped"].as_array().expect("array").iter();
@@ -400,17 +302,22 @@ fn exclusions_remove_subtrees_and_protect_enclosing_candidates() {
 }
 
 #[test]
-fn project_filter_selects_exact_projects() {
+fn project_filter_includes_nested_projects() {
     let fixture = Fixture::new(&[
         "a/Cargo.toml",
         "a/target/CACHEDIR.TAG",
-        "b/Cargo.toml",
-        "b/target/CACHEDIR.TAG",
+        "a/crates/x/package.json",
+        "a/crates/x/node_modules/y",
+        "ab/Cargo.toml",
+        "ab/target/CACHEDIR.TAG",
         "c/x",
     ]);
     let report = fixture.scan(&["--project", "./a"]);
-    assert_eq!(fixture.relative(&report, "candidates"), ["a/target"]);
-    assert_eq!(fixture.relative(&report, "projects"), ["a"]);
+    let candidates = fixture.relative(&report, "candidates");
+    assert_eq!(candidates, ["a/crates/x/node_modules", "a/target"]);
+    assert_eq!(fixture.relative(&report, "projects"), ["a", "a/crates/x"]);
+    let nested = fixture.candidates(&["--project", "a/crates/x"]);
+    assert_eq!(nested, ["a/crates/x/node_modules"]);
     for invalid in ["c", "missing", ".."] {
         let output = fixture.run(&["scan", "--project", invalid]);
         assert_eq!(output.status.code(), Some(1), "{invalid}");
@@ -470,7 +377,7 @@ fn explicit_configuration_replaces_user_configuration() {
     fixture.user_config("[scan]\nexclude = ['a', 'not-here']\njobs = 2\n");
     let projects = |args: &[&str]| fixture.relative(&fixture.scan(args), "projects");
     assert_eq!(projects(&[]), ["b"]);
-    fs::write(fixture.temp.path().join("other.toml"), "").expect("configuration");
+    fs::write(fixture.root().with_file_name("other.toml"), "").expect("configuration");
     assert_eq!(projects(&["--config", "../other.toml"]), ["a", "b"]);
     assert_eq!(fixture.run(&["scan", "--config", "missing.toml"]).status.code(), Some(1));
     fixture.user_config("[scan]\nexcludes = []\n");
@@ -514,26 +421,10 @@ fn scanning_changes_nothing_and_is_deterministic() {
     assert_eq!(fixture.snapshot(), before);
 }
 
-/// Creates a directory link: a junction on Windows, which needs no privileges.
-fn link_directory(target: &Path, link: &Path) {
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link).expect("symlink");
-    #[cfg(windows)]
-    {
-        let output = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .args([link, target])
-            .output()
-            .expect("mklink runs");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    }
-}
-
 #[test]
 fn links_are_not_followed() {
     let fixture = Fixture::new(&["web/package.json", "web/node_modules/a/x", "real/"]);
-    let outside = fixture.temp.path().join("outside");
-    fs::create_dir(&outside).expect("directory");
+    let outside = fixture.outside();
     fs::write(outside.join("Cargo.toml"), "not measured").expect("file");
     link_directory(&outside, &fixture.root().join("real").join("link"));
     link_directory(&outside, &fixture.root().join("web").join("node_modules").join("link"));
@@ -549,36 +440,6 @@ fn links_are_not_followed() {
     // An excluded link is matched by its own path, not by its target.
     let excluded = fixture.scan(&["--exclude", "web/node_modules/link"]);
     assert_eq!(excluded["totals"]["candidates"], 0);
-}
-
-/// Denies listing a directory. Returns false if this user bypasses permissions, such as root.
-fn deny_listing(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("permissions");
-    }
-    #[cfg(windows)]
-    {
-        // *S-1-1-0 is the language-independent identifier of "Everyone".
-        let status = Command::new("icacls")
-            .arg(path)
-            .args(["/deny", "*S-1-1-0:(RD)"])
-            .output()
-            .expect("icacls");
-        assert!(status.status.success());
-    }
-    fs::read_dir(path).is_err()
-}
-
-fn allow_listing(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("permissions");
-    }
-    #[cfg(windows)]
-    Command::new("icacls").arg(path).args(["/remove:d", "*S-1-1-0"]).output().expect("icacls");
 }
 
 #[test]
