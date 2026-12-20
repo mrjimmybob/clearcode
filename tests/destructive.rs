@@ -356,10 +356,16 @@ fn an_allowed_link_authorizes_only_its_resolved_target() {
     // A link to somewhere else does not authorize this fixture.
     link_directory(&fixture.outside(), &link);
     assert_refused(&fixture, &plan, &[&link], "not strictly inside");
-    // A link to a protected directory is refused.
+    // A link to a protected directory is refused for what it resolves to. Windows has a dedicated
+    // rule for its system directory, which is checked before the general protected directories.
     let link = fixture.outside().join("system");
-    link_directory(Path::new(if cfg!(windows) { r"C:\Windows" } else { "/usr" }), &link);
-    assert_refused(&fixture, &plan, &[&fixture.root(), &link], "protected directory");
+    let (system, reason) = if cfg!(windows) {
+        (r"C:\Windows", "is inside a Windows system directory")
+    } else {
+        ("/usr", "is inside the protected directory /usr")
+    };
+    link_directory(Path::new(system), &link);
+    assert_refused(&fixture, &plan, &[&fixture.root(), &link], reason);
 }
 
 /// The test script mounts one volume inside another on the same filesystem, like a bind mount.
