@@ -1,0 +1,28 @@
+[package]
+name = "clearcode"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Find software projects and measure their reproducible build artifacts and dependency caches"
+repository = "https://github.com/mrjimmybob/clearcode"
+readme = "README.md"
+keywords = ["cleanup", "build", "artifacts", "disk-usage", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+comfy-table = "8.0.1"
+glob = "0.3.4"
+indicatif = "0.18.6"
+rayon = "1.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dev-dependencies]
+tempfile = "3.27.0"

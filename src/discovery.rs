@@ -1,0 +1,606 @@
+//! Single-pass project discovery and measurement.
+//!
+//! One top-down parallel walk does everything. Each directory is listed once, classified against
+//! the projects above it, checked for project markers, and measured. Only per-directory aggregates
+//! travel back up, so memory use does not depend on the number of files.
+
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use glob::{MatchOptions, Pattern};
+use rayon::prelude::*;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::config::CustomRule;
+use crate::fs_safety::{EntryKind, Listing, is_git_metadata, same_name};
+use crate::rules::{self, RuleMatch, has_extension};
+use crate::technology::Technology;
+
+/// A detected project root.
+#[derive(Debug, Clone, Default)]
+pub struct Project {
+    pub path: PathBuf,
+    /// Marker file names with the technology each one indicates.
+    pub markers: Vec<(Technology, String)>,
+    /// Indexes of custom rules activated in this root.
+    pub custom_rules: Vec<usize>,
+    /// Build directories named by CMake presets, with the preset name.
+    pub preset_dirs: Vec<(PathBuf, String)>,
+}
+
+impl Project {
+    pub fn has(&self, technology: Technology) -> bool {
+        self.markers.iter().any(|(t, _)| *t == technology)
+    }
+
+    pub fn markers_for(&self, technology: Technology) -> Vec<String> {
+        self.markers.iter().filter(|(t, _)| *t == technology).map(|(_, m)| m.clone()).collect()
+    }
+
+    /// Sorted, unique technologies.
+    pub fn technologies(&self) -> Vec<Technology> {
+        let mut technologies: Vec<_> = self.markers.iter().map(|(t, _)| *t).collect();
+        technologies.sort_unstable();
+        technologies.dedup();
+        technologies
+    }
+}
+
+/// A directory on the path from the scan root to the directory being visited.
+#[derive(Debug)]
+pub struct Frame<'a> {
+    pub listing: &'a Listing,
+    pub project: Option<Arc<Project>>,
+    pub parent: Option<&'a Frame<'a>>,
+}
+
+impl Frame<'_> {
+    /// Enclosing projects, nearest first.
+    pub fn projects(&self) -> impl Iterator<Item = &Arc<Project>> {
+        std::iter::successors(Some(self), |frame| frame.parent)
+            .filter_map(|frame| frame.project.as_ref())
+    }
+}
+
+/// A confirmed, safe and selected artifact directory with its measurements.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub path: PathBuf,
+    /// Every matching rule.
+    pub matches: Vec<RuleMatch>,
+    /// Index into `matches` of the most specific selected rule.
+    pub primary: usize,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+/// A path that was left out or left alone on purpose, or a problem met during the scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub path: PathBuf,
+    pub category: Category,
+    pub message: String,
+}
+
+/// Machine-readable reason for a [`Note`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Category {
+    /// Something could not be read, so results are incomplete.
+    Access,
+    /// A manifest is malformed; rules that need it are disabled for that project.
+    Manifest,
+    /// A command-line selection had no effect.
+    Selection,
+    GitMetadata,
+    Link,
+    Excluded,
+    FilesystemBoundary,
+    /// An artifact that must not be removed because of what it contains.
+    Protected,
+    /// A rule almost matched.
+    Ambiguous,
+}
+
+/// Restricts which artifacts become candidates. Empty lists select everything.
+#[derive(Debug, Default)]
+pub struct Selection {
+    pub languages: Vec<Technology>,
+    pub projects: Vec<PathBuf>,
+    /// Technologies whose built-in rules are switched off.
+    pub disabled: Vec<Technology>,
+}
+
+impl Selection {
+    fn selects(&self, found: &RuleMatch) -> bool {
+        (found.custom || !self.disabled.contains(&found.technology))
+            && (self.languages.is_empty() || self.languages.contains(&found.technology))
+            && (self.projects.is_empty() || self.projects.contains(&found.owner.path))
+    }
+
+    /// Whether a project belongs in filtered project lists.
+    pub fn includes(&self, project: &Project) -> bool {
+        (self.languages.is_empty() || self.languages.iter().any(|t| project.has(*t)))
+            && (self.projects.is_empty() || self.projects.contains(&project.path))
+    }
+}
+
+/// Live counters for progress display.
+#[derive(Debug, Default)]
+pub struct Progress {
+    pub directories: AtomicU64,
+    pub files: AtomicU64,
+    pub bytes: AtomicU64,
+}
+
+/// Aggregate measurements of a subtree.
+#[derive(Debug, Default)]
+pub struct Subtree {
+    pub bytes: u64,
+    pub files: u64,
+    pub directories: u64,
+    links: u64,
+    /// The first thing found that forbids removing an enclosing candidate.
+    hazard: Option<(PathBuf, &'static str)>,
+}
+
+impl Subtree {
+    fn merge(mut self, other: Self) -> Self {
+        self.bytes += other.bytes;
+        self.files += other.files;
+        self.directories += other.directories;
+        self.links += other.links;
+        self.hazard = self.hazard.or(other.hazard);
+        self
+    }
+
+    fn flag(&mut self, path: PathBuf, reason: &'static str) {
+        self.hazard.get_or_insert((path, reason));
+    }
+}
+
+/// Everything found by a walk, in no particular order.
+#[derive(Debug, Default)]
+pub struct Findings {
+    pub projects: Vec<Arc<Project>>,
+    pub candidates: Vec<Candidate>,
+    pub issues: Vec<Note>,
+    pub skipped: Vec<Note>,
+}
+
+/// How the walker treats the directory it is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Region {
+    /// User content: projects are discovered here.
+    Source,
+    /// Generated content that is not selected: no discovery, but selected rules of enclosing
+    /// projects still apply, so filters take effect before overlaps are collapsed.
+    Artifact,
+    /// Inside a selected candidate: only measured.
+    Candidate,
+}
+
+/// Explicitly excluded paths, indexed by parent directory for cheap lookup.
+#[derive(Debug, Default)]
+pub struct Exclusions(HashMap<PathBuf, Vec<OsString>>);
+
+impl Exclusions {
+    pub fn insert(&mut self, path: &Path) {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            self.0.entry(parent.to_path_buf()).or_default().push(name.to_owned());
+        }
+    }
+
+    fn names_in(&self, directory: &Path) -> &[OsString] {
+        self.0.get(directory).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Inputs and shared state of a walk.
+#[derive(Debug)]
+pub struct Walker<'a> {
+    pub root: &'a Path,
+    pub root_device: u64,
+    pub custom_rules: &'a [CustomRule],
+    pub selection: &'a Selection,
+    pub excluded: &'a Exclusions,
+    /// When unset, artifacts are pruned and file sizes are not read.
+    pub measure: bool,
+    pub progress: &'a Progress,
+    pub findings: Mutex<Findings>,
+}
+
+impl Walker<'_> {
+    /// Walks the whole root. Runs on the current rayon pool.
+    pub fn walk(&self) -> Subtree {
+        self.visit(self.root.to_path_buf(), None, Region::Source)
+    }
+
+    fn visit(&self, path: PathBuf, parent: Option<&Frame<'_>>, outer: Region) -> Subtree {
+        let listing = match Listing::read(&path, self.measure) {
+            Ok(listing) => listing,
+            Err(error) => {
+                let mut tree = Subtree::default();
+                self.access_issue(&path, &error);
+                tree.flag(path, "cannot be read");
+                return tree;
+            }
+        };
+        let mut region = outer;
+        let mut matches = Vec::new();
+        if let Some(parent) = parent.filter(|_| outer != Region::Candidate) {
+            (region, matches) = self.classify(&path, &listing, parent, outer);
+            if region != Region::Source && !self.measure {
+                return Subtree { directories: 1, ..Subtree::default() };
+            }
+        }
+
+        let project = (region == Region::Source).then(|| self.detect(&path, &listing)).flatten();
+        let (tree, children) = self.inspect_entries(&path, &listing, region);
+        self.progress.directories.fetch_add(1, Ordering::Relaxed);
+        self.progress.files.fetch_add(tree.files, Ordering::Relaxed);
+        self.progress.bytes.fetch_add(tree.bytes, Ordering::Relaxed);
+
+        let frame = Frame { listing: &listing, project, parent };
+        let below = children
+            .into_par_iter()
+            .map(|name| self.visit(path.join(name), Some(&frame), region))
+            .reduce(Subtree::default, Subtree::merge);
+        let tree = tree.merge(below);
+
+        if region != outer {
+            self.finish_artifact(path, region, matches, &tree);
+        }
+        tree
+    }
+
+    /// Decides how a directory is treated, recording near misses.
+    fn classify(
+        &self,
+        path: &Path,
+        listing: &Listing,
+        parent: &Frame<'_>,
+        outer: Region,
+    ) -> (Region, Vec<RuleMatch>) {
+        let found = rules::classify(path, listing, parent, self.custom_rules);
+        let own_marker = rules::own_project_marker(listing, &found.matches);
+        if !found.matches.is_empty() && own_marker.is_none() {
+            return if found.matches.iter().any(|m| self.selection.selects(m)) {
+                (Region::Candidate, found.matches)
+            } else {
+                (Region::Artifact, Vec::new())
+            };
+        }
+        if outer != Region::Source {
+            return (outer, Vec::new());
+        }
+
+        let generated = rules::is_generated_tree(path, listing);
+        let mut reasons = found.near_misses;
+        match own_marker.filter(|_| !found.matches.is_empty()) {
+            Some(marker) => reasons.push(format!("is itself a project root ({marker})")),
+            None if reasons.is_empty() => reasons.extend(generated.map(str::to_owned)),
+            None => {}
+        }
+        if !reasons.is_empty() {
+            self.skip(path.to_path_buf(), Category::Ambiguous, reasons.join("; "));
+        }
+        let region = if generated.is_some() { Region::Artifact } else { Region::Source };
+        (region, Vec::new())
+    }
+
+    /// Measures files and returns the subdirectories to visit.
+    fn inspect_entries(
+        &self,
+        path: &Path,
+        listing: &Listing,
+        region: Region,
+    ) -> (Subtree, Vec<OsString>) {
+        let mut tree = Subtree { directories: 1, ..Subtree::default() };
+        let mut children = Vec::new();
+        for (path, error) in &listing.errors {
+            self.access_issue(path, error);
+            tree.flag(path.clone(), "cannot be read");
+        }
+        let excluded = self.excluded.names_in(path);
+        // Links inside artifacts are summarized once per artifact; package managers create many.
+        let note = |name: &OsStr, category, message: &str| {
+            if region == Region::Source {
+                self.skip(path.join(name), category, message.to_owned());
+            }
+        };
+        for entry in &listing.entries {
+            if is_git_metadata(&entry.name) {
+                note(&entry.name, Category::GitMetadata, "Git metadata is never inspected");
+                tree.flag(path.join(&entry.name), "is Git metadata");
+            } else if excluded.contains(&entry.name) {
+                self.skip(path.join(&entry.name), Category::Excluded, "explicitly excluded".into());
+                tree.flag(path.join(&entry.name), "is explicitly excluded");
+            } else {
+                match entry.kind {
+                    EntryKind::File => {
+                        tree.files += 1;
+                        tree.bytes += entry.len;
+                    }
+                    EntryKind::Link => {
+                        tree.links += 1;
+                        note(&entry.name, Category::Link, "link or reparse point, not followed");
+                    }
+                    EntryKind::Dir if entry.device != self.root_device => {
+                        let path = path.join(&entry.name);
+                        let message = "mount point of another filesystem".to_owned();
+                        self.skip(path.clone(), Category::FilesystemBoundary, message);
+                        tree.flag(path, "is on another filesystem");
+                    }
+                    EntryKind::Dir => children.push(entry.name.clone()),
+                    EntryKind::Other => {}
+                }
+            }
+        }
+        (tree, children)
+    }
+
+    /// Records a candidate, or explains why a recognized artifact must be left alone.
+    fn finish_artifact(
+        &self,
+        path: PathBuf,
+        region: Region,
+        mut matches: Vec<RuleMatch>,
+        tree: &Subtree,
+    ) {
+        if tree.links > 0 {
+            let message = format!("contains {} link(s), not followed or measured", tree.links);
+            self.skip(path.clone(), Category::Link, message);
+        }
+        if region != Region::Candidate {
+            return;
+        }
+        if let Some((hazard, reason)) = &tree.hazard {
+            let message = match hazard.strip_prefix(&path) {
+                Ok(inner) if !inner.as_os_str().is_empty() => {
+                    format!("not a candidate: '{}' inside it {reason}", inner.display())
+                }
+                _ => format!("not a candidate: {reason}"),
+            };
+            self.skip(path, Category::Protected, message);
+            return;
+        }
+        matches.sort_by_key(RuleMatch::precedence);
+        let primary = matches.iter().position(|m| self.selection.selects(m)).unwrap_or(0);
+        let candidate = Candidate { path, matches, primary, bytes: tree.bytes, files: tree.files };
+        self.record(|findings| findings.candidates.push(candidate));
+    }
+
+    fn detect(&self, path: &Path, listing: &Listing) -> Option<Arc<Project>> {
+        let mut project = Project {
+            path: path.to_path_buf(),
+            markers: project_markers(listing),
+            ..Project::default()
+        };
+        self.detect_frameworks(&mut project, listing);
+        if listing.has_file("CMakePresets.json")
+            && let Some(presets) = self.read_json(&path.join("CMakePresets.json"))
+        {
+            project.preset_dirs = preset_build_dirs(path, &presets);
+        }
+        for (index, rule) in self.custom_rules.iter().enumerate() {
+            let found = listing.files().find(|f| rule.markers.iter().any(|m| glob_matches(m, f)));
+            if let Some(marker) = found {
+                project.custom_rules.push(index);
+                let marker = (rule.language, marker.to_owned());
+                if !project.markers.contains(&marker) {
+                    project.markers.push(marker);
+                }
+            }
+        }
+        if project.markers.is_empty() {
+            return None;
+        }
+        let project = Arc::new(project);
+        self.record(|findings| findings.projects.push(Arc::clone(&project)));
+        Some(project)
+    }
+
+    fn detect_frameworks(&self, project: &mut Project, listing: &Listing) {
+        if !listing.has_file("package.json") {
+            return;
+        }
+        let manifest = self.read_json(&project.path.join("package.json"));
+        let declares = |package: &str| {
+            ["dependencies", "devDependencies"].iter().any(|table| {
+                let table = manifest.as_ref().and_then(|manifest| manifest.get(table));
+                table.and_then(|table| table.get(package)).is_some()
+            })
+        };
+        for (technology, package, config) in [
+            (Technology::NextJs, "next", "next.config."),
+            (Technology::Nuxt, "nuxt", "nuxt.config."),
+        ] {
+            let config = listing.files().find(|file| file.starts_with(config));
+            let marker = config.or_else(|| declares(package).then_some("package.json"));
+            if let Some(marker) = marker {
+                project.markers.push((technology, marker.to_owned()));
+            }
+        }
+    }
+
+    /// Reads a JSON manifest. Failures are reported and disable only the rules that need it.
+    fn read_json(&self, path: &Path) -> Option<Value> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.access_issue(path, &error);
+                return None;
+            }
+        };
+        let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        match serde_json::from_slice(text) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                let message = format!("malformed manifest, dependent rules disabled: {error}");
+                self.issue(path, Category::Manifest, message);
+                None
+            }
+        }
+    }
+
+    fn access_issue(&self, path: &Path, error: &io::Error) {
+        self.issue(path, Category::Access, error.to_string());
+    }
+
+    fn issue(&self, path: &Path, category: Category, message: String) {
+        let note = Note { path: path.to_path_buf(), category, message };
+        self.record(|findings| findings.issues.push(note));
+    }
+
+    fn skip(&self, path: PathBuf, category: Category, message: String) {
+        self.record(|findings| findings.skipped.push(Note { path, category, message }));
+    }
+
+    fn record(&self, update: impl FnOnce(&mut Findings)) {
+        update(&mut self.findings.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+/// Built-in project markers among a directory's files, sorted by technology.
+pub fn project_markers(listing: &Listing) -> Vec<(Technology, String)> {
+    // CMake generates Makefiles and Visual Studio projects into its build directories.
+    let generated = rules::is_cmake_build_root(listing);
+    let mut markers: Vec<_> = listing
+        .files()
+        .filter_map(|file| Some((marker_technology(file)?, file.to_owned())))
+        .filter(|(technology, _)| {
+            !(generated && matches!(technology, Technology::Cpp | Technology::DotNet))
+        })
+        .collect();
+    markers.sort();
+    markers
+}
+
+fn marker_technology(file: &str) -> Option<Technology> {
+    use Technology as T;
+    const NAMES: &[(&str, Technology)] = &[
+        ("Cargo.toml", T::Rust),
+        ("package.json", T::JavaScript),
+        ("CMakeLists.txt", T::Cpp),
+        ("CMakePresets.json", T::Cpp),
+        ("Makefile", T::Cpp),
+        ("makefile", T::Cpp),
+        ("pom.xml", T::Maven),
+        ("build.gradle", T::Gradle),
+        ("build.gradle.kts", T::Gradle),
+        ("settings.gradle", T::Gradle),
+        ("settings.gradle.kts", T::Gradle),
+        ("pyproject.toml", T::Python),
+        ("setup.py", T::Python),
+        ("setup.cfg", T::Python),
+        ("requirements.txt", T::Python),
+        ("Pipfile", T::Python),
+        ("go.mod", T::Go),
+        ("go.work", T::Go),
+        ("pubspec.yaml", T::Dart),
+        ("mix.exs", T::Elixir),
+        ("stack.yaml", T::Haskell),
+        ("cabal.project", T::Haskell),
+        ("build.zig", T::Zig),
+        ("build.zig.zon", T::Zig),
+        ("gleam.toml", T::Gleam),
+    ];
+    if let Some((_, technology)) = NAMES.iter().find(|(name, _)| same_name(file, name)) {
+        return Some(*technology);
+    }
+    if has_extension(file, &["csproj", "fsproj", "vbproj", "sln", "slnx"]) {
+        Some(T::DotNet)
+    } else if has_extension(file, &["vcxproj"]) {
+        Some(T::Cpp)
+    } else if has_extension(file, &["cabal"]) {
+        Some(T::Haskell)
+    } else {
+        None
+    }
+}
+
+fn glob_matches(pattern: &str, file: &str) -> bool {
+    let options = MatchOptions { case_sensitive: !cfg!(windows), ..MatchOptions::new() };
+    // Patterns were validated when the configuration was loaded.
+    Pattern::new(pattern).is_ok_and(|pattern| pattern.matches_with(file, options))
+}
+
+/// Resolves `binaryDir` of configure presets when it only uses statically known macros.
+fn preset_build_dirs(root: &Path, presets: &Value) -> Vec<(PathBuf, String)> {
+    let Some(presets) = presets.get("configurePresets").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let resolve = |preset: &Value| {
+        let name = preset.get("name")?.as_str()?;
+        let template = inherited_binary_dir(presets, preset, 0)?;
+        let relative = match template.strip_prefix("${sourceDir}") {
+            Some(rest) => rest.trim_start_matches(['/', '\\']),
+            None => template,
+        }
+        .replace("${presetName}", name);
+        if relative.contains('$') {
+            return None;
+        }
+        // Absolute paths and parent traversal are not project-local.
+        let mut path = root.to_path_buf();
+        for component in Path::new(&relative).components() {
+            match component {
+                Component::Normal(part) => path.push(part),
+                Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        (path != root).then(|| (path, name.to_owned()))
+    };
+    presets.iter().filter_map(resolve).collect()
+}
+
+fn inherited_binary_dir<'a>(
+    presets: &'a [Value],
+    preset: &'a Value,
+    depth: usize,
+) -> Option<&'a str> {
+    const MAX_INHERITANCE: usize = 8;
+    if let Some(dir) = preset.get("binaryDir") {
+        return dir.as_str();
+    }
+    if depth == MAX_INHERITANCE {
+        return None;
+    }
+    let parents: Vec<&str> = match preset.get("inherits")? {
+        Value::String(name) => vec![name],
+        Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+        _ => return None,
+    };
+    parents.into_iter().find_map(|parent| {
+        let is_parent = |p: &&Value| p.get("name").and_then(Value::as_str) == Some(parent);
+        inherited_binary_dir(presets, presets.iter().find(is_parent)?, depth + 1)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn presets_resolve_inherited_local_directories_only() {
+        let presets = json!({"configurePresets": [
+            {"name": "base", "binaryDir": "${sourceDir}/out/${presetName}"},
+            {"name": "debug", "inherits": ["base"]},
+            {"name": "env", "binaryDir": "$env{BUILD}/x"},
+            {"name": "outside", "binaryDir": "${sourceDir}/../build"},
+            {"name": "loop", "inherits": "loop"}
+        ]});
+        let root = Path::new("root");
+        let expected = |name: &str| (root.join("out").join(name), name.to_owned());
+        assert_eq!(preset_build_dirs(root, &presets), [expected("base"), expected("debug")]);
+    }
+}
