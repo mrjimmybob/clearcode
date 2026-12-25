@@ -216,15 +216,17 @@ pub fn is_filesystem_root(path: &Path) -> io::Result<bool> {
     Ok(device(&fs::metadata(path)?) != device(&fs::metadata(parent)?))
 }
 
+/// Whether an entry is a Windows reparse point of any kind.
 #[cfg(windows)]
-fn is_reparse_point(metadata: &Metadata) -> bool {
+pub fn is_reparse_point(metadata: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+/// Whether an entry is a Windows reparse point of any kind.
 #[cfg(not(windows))]
-fn is_reparse_point(_metadata: &Metadata) -> bool {
+pub fn is_reparse_point(_metadata: &Metadata) -> bool {
     false
 }
 

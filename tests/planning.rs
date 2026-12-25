@@ -1,6 +1,7 @@
-//! End-to-end tests of cleanup previews, saved plans and exclusion exports.
+//! End-to-end tests of cleanup previews, saved plans, project policies and exclusion lists.
 //!
-//! Nothing here runs `clearcode apply`, so these tests are safe on any machine.
+//! Nothing here runs `clearcode apply` or `clearcode setup`, so these tests are safe on any
+//! machine. Policy files are written by the tests themselves, into their own fixtures.
 
 mod common;
 
@@ -31,6 +32,7 @@ fn previews_change_nothing() {
 #[test]
 fn previews_explain_missing_authorization() {
     let fixture = Fixture::new(MIXED);
+    fixture.permit(&["app", "web"]);
     let note = |config: &str| {
         fixture.user_config(config);
         stderr(&fixture.run(&["clean"]))
@@ -44,6 +46,7 @@ fn previews_explain_missing_authorization() {
 #[test]
 fn a_plan_records_exactly_the_previewed_candidates() {
     let fixture = Fixture::new(MIXED);
+    fixture.permit(&["app", "web"]);
     let before = fixture.files();
     let plan = fixture.save_plan(&["--language", "rust", "--exclude", "web"]);
     assert_eq!(fixture.files(), before);
@@ -92,6 +95,12 @@ fn protected_locations_never_enter_a_plan() {
         "Program Files/app/package.json",
         "Program Files/app/node_modules/y",
     ]);
+    fixture.permit(&[
+        "home/.vscode/extensions/x",
+        "home/AppData/Local/Programs/app",
+        "home/dev/app",
+        "Program Files/app",
+    ]);
     // Scanning stays unrestricted.
     assert_eq!(fixture.candidates(&[]).len(), 4);
     let home = fixture.root().join("home");
@@ -103,7 +112,7 @@ fn protected_locations_never_enter_a_plan() {
         .output()
         .expect("clearcode runs");
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(stdout(&output).matches("not a candidate: is inside").count(), 3);
+    assert_eq!(stdout(&output).matches("[retained: is inside").count(), 3);
     let plan: Value = serde_json::from_slice(&fs::read(plan).expect("plan")).expect("JSON");
     assert_eq!(fixture.relative(&plan, "candidates"), ["home/dev/app/node_modules"]);
 }
@@ -151,6 +160,7 @@ mod native {
             "js/package.json",
             "js/node_modules/a/x",
         ]);
+        fixture.permit(&["rs", "net", "mvn", "js"]);
         let before = fixture.snapshot();
         let text = clean(&fixture, &["--method", "native"], 0);
         for expected in [
@@ -168,6 +178,7 @@ mod native {
     #[test]
     fn projects_with_protected_paths_or_outside_outputs_are_not_planned() {
         let fixture = Fixture::new(&["a/pom.xml", "a/target/maven-status/x", "a/docs/x"]);
+        fixture.permit(&["a"]);
         let text = clean(&fixture, &["--method", "native", "--exclude", "a/docs"], 0);
         assert!(text.contains("protected path: docs"), "{text}");
         fixture.write("a/pom.xml", "<build><directory>../../elsewhere</directory></build>");
@@ -179,6 +190,7 @@ mod native {
     #[test]
     fn cmake_requires_a_cache_made_for_this_location() {
         let fixture = Fixture::new(&["CMakeLists.txt", "build/CMakeFiles/x"]);
+        fixture.permit(&[""]);
         let root = fixture.root();
         let cache = |build: PathBuf| {
             format!(
@@ -196,18 +208,242 @@ mod native {
     }
 }
 
+mod policies {
+    use super::*;
+
+    fn policy_of<'a>(report: &'a Value, fixture: &Fixture, project: &str) -> &'a Value {
+        let projects = report["projects"].as_array().expect("array");
+        let relative = fixture.relative(report, "projects");
+        let index = relative.iter().position(|path| path == project).expect("project");
+        &projects[index]["policy"]
+    }
+
+    #[test]
+    fn projects_report_their_effective_policies() {
+        let fixture = Fixture::new(&[
+            "none/Cargo.toml",
+            "empty/Cargo.toml",
+            "b/Cargo.toml",
+            "b/n/Cargo.toml",
+            "b/own/Cargo.toml",
+            "bad/Cargo.toml",
+            "bad/n/Cargo.toml",
+        ]);
+        fixture.policy(&["empty"], "");
+        fixture.policy(&["b"], "cleanup = true\nexclude_artifacts = false\n");
+        fixture.policy(&["b/own"], "cleanup = false\n");
+        fixture.policy(&["bad"], "cleanup = yes\n");
+        // An invalid policy is an error: the result is complete only in a conservative sense.
+        let report = fixture.json(&["projects"], 2);
+        let policy = |project| policy_of(&report, &fixture, project);
+        assert_eq!(policy("none")["status"], "unconfigured");
+        assert_eq!(policy("none")["exclude_artifacts"], true);
+        assert_eq!(policy("empty")["status"], "configured");
+        assert_eq!(policy("empty")["cleanup"], false);
+        assert_eq!(policy("empty")["exclude_artifacts"], true);
+        assert_eq!(policy("b")["cleanup"], true);
+        assert_eq!(policy("b")["exclude_artifacts"], false);
+        // Backup settings are inherited from the nearest valid policy; cleanup never is.
+        assert_eq!(policy("b/n")["status"], "unconfigured");
+        assert_eq!(policy("b/n")["cleanup"], false);
+        assert_eq!(policy("b/n")["exclude_artifacts"], false);
+        assert!(policy("b/n")["inherited_from"].as_str().expect("parent").ends_with('b'));
+        // A nested policy wins, with defaults for omitted fields.
+        assert_eq!(policy("b/own")["exclude_artifacts"], true);
+        assert_eq!(policy("bad")["status"], "invalid");
+        assert_eq!(policy("bad")["cleanup"], false);
+        assert_eq!(policy("bad")["exclude_artifacts"], false);
+        assert!(policy("bad")["error"].as_str().expect("error").contains("malformed"));
+        // An invalid parent is passed over, so its nested project uses the defaults.
+        assert_eq!(policy("bad/n")["exclude_artifacts"], true);
+        assert_eq!(report["totals"]["configured"], 3);
+        assert_eq!(report["totals"]["unconfigured"], 3);
+        assert_eq!(report["totals"]["invalid_policies"], 1);
+        assert_eq!(report["issues"][0]["category"], "policy");
+        assert!(report["issues"][0]["path"].as_str().expect("path").ends_with(".clearcode"));
+
+        let text = stdout(&fixture.run(&["projects"]));
+        assert!(text.contains("policy: INVALID"), "{text}");
+        assert!(text.contains("invalid policies: 1"), "{text}");
+    }
+
+    #[test]
+    fn malformed_policies_are_rejected() {
+        let fixture = Fixture::new(&["p/Cargo.toml", "p/target/CACHEDIR.TAG"]);
+        for text in [
+            "cleanup = \"true\"",
+            "cleanup = 1",
+            "exclude_artifacts = \"no\"",
+            "cleanup = true\nunknown = true",
+            "[cleanup]",
+            "cleanup = true\ncleanup = true",
+            "cleanup = tru",
+        ] {
+            fixture.policy(&["p"], text);
+            let report = fixture.json(&["scan"], 2);
+            let artifact = &report["candidates"][0];
+            assert_eq!(artifact["cleanup"]["reason"], "invalid-policy", "{text}");
+            assert_eq!(artifact["backup_exclusion"]["reason"], "invalid-policy", "{text}");
+            assert_eq!(report["totals"]["cleanup_eligible"], 0, "{text}");
+        }
+    }
+
+    #[test]
+    fn scans_report_cleanup_and_backup_decisions_separately() {
+        let fixture = Fixture::new(&[
+            "rs/Cargo.toml",
+            "rs/target/CACHEDIR.TAG",
+            "net/a.csproj",
+            "net/obj/project.assets.json",
+            "net/bin/Debug/net8.0/a.dll",
+        ]);
+        fixture.policy(&["rs"], "cleanup = true\nexclude_artifacts = false\n");
+        let report = fixture.scan(&[]);
+        let artifacts = report["candidates"].as_array().expect("array");
+        assert_eq!(fixture.relative(&report, "candidates"), ["net/bin", "net/obj", "rs/target"]);
+        for net in &artifacts[..2] {
+            assert_eq!(net["cleanup"]["permitted"], false);
+            assert_eq!(net["cleanup"]["reason"], "unconfigured");
+            assert_eq!(net["backup_exclusion"]["permitted"], true);
+        }
+        assert_eq!(artifacts[2]["cleanup"]["permitted"], true);
+        assert_eq!(artifacts[2]["backup_exclusion"]["reason"], "disabled");
+        let totals = &report["totals"];
+        assert_eq!(totals["candidates"], 3);
+        assert_eq!(totals["candidate_bytes"], 3);
+        assert_eq!(totals["cleanup_eligible"], 1);
+        assert_eq!(totals["cleanup_eligible_bytes"], 1);
+        assert_eq!(totals["backup_excludable"], 2);
+        assert_eq!(totals["backup_excludable_bytes"], 2);
+        let text = stdout(&fixture.run(&["scan"]));
+        for expected in ["Detected artifacts:", "Cleanup eligible:", "Backup excludable:"] {
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn plans_hold_only_permitted_artifacts() {
+        let fixture = Fixture::new(MIXED);
+        // Nothing is permitted yet: an empty plan is a valid result.
+        let output = fixture.run(&["clean"]);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(stdout(&output).contains("[retained: no project policy]"), "{}", stdout(&output));
+        assert!(stderr(&output).contains("clearcode setup"), "{}", stderr(&output));
+        let plan = fixture.save_plan(&[]);
+        let saved: Value = serde_json::from_slice(&fs::read(&plan).expect("plan")).expect("JSON");
+        assert_eq!(saved["candidates"], Value::Array(Vec::new()));
+
+        for (web, expected) in [
+            ("", &[][..]),
+            ("cleanup = false", &[]),
+            ("exclude_artifacts = true", &[]),
+            ("cleanup = true", &["web/node_modules"]),
+        ] {
+            fixture.policy(&["web"], web);
+            let plan = fixture.save_plan(&[]);
+            let saved: Value =
+                serde_json::from_slice(&fs::read(&plan).expect("plan")).expect("JSON");
+            assert_eq!(fixture.relative(&saved, "candidates"), expected, "{web}");
+        }
+        let text = clean(&fixture, &["--verbose"], 0);
+        assert!(text.contains("Selected: 1 directories"), "{text}");
+        assert!(text.contains("Retained: 1 directories"), "{text}");
+        assert!(text.contains("has no .clearcode file with cleanup = true"), "{text}");
+    }
+
+    #[test]
+    fn cleanup_is_decided_by_the_owning_project_alone() {
+        let fixture = Fixture::new(&[
+            "p/Cargo.toml",
+            "p/target/CACHEDIR.TAG",
+            "p/sub/Cargo.toml",
+            "p/sub/target/CACHEDIR.TAG",
+            "p/py/pyproject.toml",
+            "p/py/web/package.json",
+            "p/py/web/__pycache__/a.pyc",
+            "q/Cargo.toml",
+            "q/target/CACHEDIR.TAG",
+            "q/sub/Cargo.toml",
+            "q/sub/target/CACHEDIR.TAG",
+        ]);
+        fixture.permit(&["p", "p/py", "q/sub"]);
+        fixture.policy(&["q"], "cleanup = false\n");
+        let report = fixture.scan(&[]);
+        let artifacts = report["candidates"].as_array().expect("array");
+        let decision = |relative: &str| {
+            let index = fixture
+                .relative(&report, "candidates")
+                .iter()
+                .position(|path| path == relative)
+                .expect("artifact");
+            artifacts[index]["cleanup"].clone()
+        };
+        assert_eq!(decision("p/target")["permitted"], true);
+        // Permission is never inherited from a parent.
+        assert_eq!(decision("p/sub/target")["reason"], "unconfigured");
+        // Owned by `p/py`, whose permission suffices although it lies in an unconfigured project.
+        assert_eq!(decision("p/py/web/__pycache__")["permitted"], true);
+        // A nested project's own permission does not depend on its parent.
+        assert_eq!(decision("q/target")["reason"], "disabled");
+        assert_eq!(decision("q/sub/target")["permitted"], true);
+    }
+
+    #[test]
+    fn a_policy_inside_an_artifact_protects_it() {
+        let fixture = Fixture::new(&["p/Cargo.toml", "p/target/CACHEDIR.TAG", "p/target/x/y"]);
+        fixture.permit(&["p"]);
+        fixture.policy(&["p/target/x"], "cleanup = false");
+        let report = fixture.scan(&[]);
+        assert_eq!(report["totals"]["candidates"], 0);
+        let skipped = report["skipped"].as_array().expect("array");
+        assert!(skipped.iter().any(|note| {
+            note["category"] == "protected"
+                && note["message"].as_str().is_some_and(|m| m.contains("policy file"))
+        }));
+        // Neither removed nor excluded from backups.
+        assert_eq!(stdout(&fixture.run(&["exclusions"])), "");
+    }
+
+    #[test]
+    fn policies_outside_project_roots_are_ignored() {
+        let fixture =
+            Fixture::new(&["folder/x", "folder/p/Cargo.toml", "folder/p/target/CACHEDIR.TAG"]);
+        fixture.permit(&["folder"]);
+        let report = fixture.scan(&[]);
+        assert_eq!(report["candidates"][0]["cleanup"]["reason"], "unconfigured");
+        let categories: Vec<_> =
+            report["skipped"].as_array().expect("array").iter().map(|n| &n["category"]).collect();
+        assert_eq!(categories, ["policy"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_name_must_match_exactly() {
+        let fixture = Fixture::new(&["p/Cargo.toml", "p/target/CACHEDIR.TAG"]);
+        fixture.write("p/.CLEARCODE", "cleanup = true");
+        let report = fixture.json(&["scan"], 2);
+        assert_eq!(report["candidates"][0]["cleanup"]["reason"], "invalid-policy");
+        let message = report["issues"][0]["message"].as_str().expect("message");
+        assert!(message.contains("named exactly"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_policies_grant_nothing() {
+        let fixture = Fixture::new(&["p/Cargo.toml", "p/target/CACHEDIR.TAG"]);
+        let elsewhere = fixture.outside().join("permitting");
+        fs::write(&elsewhere, "cleanup = true").expect("file");
+        std::os::unix::fs::symlink(&elsewhere, fixture.root().join("p/.clearcode")).expect("link");
+        let report = fixture.json(&["scan"], 2);
+        assert_eq!(report["candidates"][0]["cleanup"]["reason"], "invalid-policy");
+    }
+}
+
 mod exclusions {
     use super::*;
 
     const PROJECTS: &[&str] =
         &["a b/Cargo.toml", "a b/target/CACHEDIR.TAG", "ñ/package.json", "ñ/node_modules/x/y"];
-
-    fn native(fixture: &Fixture, relative: &str) -> String {
-        let report = fixture.json(&["projects"], 0);
-        let root = PathBuf::from(report["root"].as_str().expect("root"));
-        let path = relative.split('/').fold(root, |path, part| path.join(part));
-        path.to_str().expect("UTF-8").to_owned()
-    }
 
     fn export(fixture: &Fixture, args: &[&str]) -> String {
         let output = fixture.run(&[&["exclusions"], args].concat());
@@ -216,88 +452,166 @@ mod exclusions {
     }
 
     #[test]
-    fn formats_list_the_same_directories() {
+    fn lists_are_rooted_at_the_scan_root_with_forward_slashes() {
         let fixture = Fixture::new(PROJECTS);
         let before = fixture.snapshot();
-        let (target, modules) =
-            (native(&fixture, "a b/target"), native(&fixture, "ñ/node_modules"));
-        assert_eq!(export(&fixture, &[]), format!("{target}\n{modules}\n"));
-        assert_eq!(
-            export(&fixture, &["--format", "robocopy"]),
-            format!("/XD \"{target}\" \"{modules}\"\n")
-        );
-        let json: Value =
-            serde_json::from_str(&export(&fixture, &["--format", "json"])).expect("JSON");
-        assert_eq!(json["schema_version"], 1);
-        assert_eq!(json["complete"], true);
-        assert_eq!(json["candidates"][0]["path"], target.as_str());
-        assert_eq!(json["candidates"][0]["artifact"], "target");
-        assert_eq!(export(&fixture, &["--language", "rust"]), format!("{target}\n"));
+        assert_eq!(export(&fixture, &[]), "/a b/target/**\n/ñ/node_modules/**\n");
+        assert_eq!(export(&fixture, &["--language", "rust"]), "/a b/target/**\n");
+        // Relative to whatever root is scanned.
+        assert_eq!(export(&fixture, &["a b"]), "/target/**\n");
         assert_eq!(fixture.snapshot(), before);
+        // Only the Rclone format exists.
+        let output = fixture.run(&["exclusions", "--format", "paths"]);
+        assert_eq!(output.status.code(), Some(2));
+    }
+
+    #[test]
+    fn backup_policies_are_independent_of_cleanup() {
+        let fixture = Fixture::new(&[
+            "rs/Cargo.toml",
+            "rs/target/CACHEDIR.TAG",
+            "net/a.csproj",
+            "net/obj/project.assets.json",
+            "net/bin/Debug/net8.0/a.dll",
+            "src/bin/tool.sh",
+            "src/obj/notes",
+        ]);
+        fixture.policy(&["rs"], "cleanup = true\nexclude_artifacts = false\n");
+        // Reproducible .NET output is excluded although it may not be removed, and the Rust
+        // target is kept in backups although it may be removed.
+        assert_eq!(export(&fixture, &[]), "/net/bin/**\n/net/obj/**\n");
+        let plan = fixture.save_plan(&[]);
+        let saved: Value = serde_json::from_slice(&fs::read(&plan).expect("plan")).expect("JSON");
+        assert_eq!(fixture.relative(&saved, "candidates"), ["rs/target"]);
+        // Exclusion can be switched off per project, and an empty policy restores the default.
+        fixture.policy(&["net"], "exclude_artifacts = false\n");
+        assert_eq!(export(&fixture, &[]), "");
+        fixture.policy(&["net"], "");
+        assert_eq!(export(&fixture, &[]).lines().count(), 2);
+    }
+
+    /// Names with pattern characters, beside similarly named directories that must stay in.
+    const SIMILAR: &[&str] = &[
+        "app [1]/package.json",
+        "app [1]/node_modules/m/x",
+        "app 1/package.json",
+        "app 1/node_modules-old/x",
+        "{curly}/Cargo.toml",
+        "{curly}/target/CACHEDIR.TAG",
+        "{curly}/target2/x",
+        "{curly}/src/target/x",
+        "c/Cargo.toml",
+        "c/target/CACHEDIR.TAG",
+        "cc/Cargo.toml",
+        "cc/src/x",
+        "x.y+(z)^$!#;/package.json",
+        "x.y+(z)^$!#;/node_modules/x",
+        "über/package.json",
+        "über/node_modules/x",
+    ];
+
+    #[test]
+    fn patterns_match_only_the_detected_literal_paths() {
+        let fixture = Fixture::new(SIMILAR);
+        let list = export(&fixture, &[]);
+        // Sorted by bytes, so the escaped brace comes first.
+        assert_eq!(
+            list,
+            "/\\{curly\\}/target/**\n/app \\[1\\]/node_modules/**\n/c/target/**\n\
+             /x.y+(z)^$!#;/node_modules/**\n/über/node_modules/**\n"
+        );
+        // Rclone itself, if installed, lists exactly the files that are not artifacts.
+        let file = fixture.outside().join("exclusions.txt");
+        fs::write(&file, &list).expect("list");
+        let Ok(output) = std::process::Command::new("rclone")
+            .args(["lsf", "-R", "--files-only", "--exclude-from"])
+            .arg(&file)
+            .arg(fixture.root())
+            .output()
+        else {
+            // The isolated test environments install Rclone and require this check.
+            assert!(
+                std::env::var_os("CLEARCODE_REQUIRE_RCLONE").is_none(),
+                "rclone is required but could not be started"
+            );
+            eprintln!("skipped: rclone is not installed");
+            return;
+        };
+        assert!(output.status.success(), "{}", stderr(&output));
+        let mut listed: Vec<_> = stdout(&output).lines().map(str::to_owned).collect();
+        listed.sort();
+        let excluded = [
+            "{curly}/target/",
+            "app [1]/node_modules/",
+            "c/target/",
+            "x.y+(z)^$!#;/node_modules/",
+            "über/node_modules/",
+        ];
+        let mut expected: Vec<_> = fixture
+            .files()
+            .into_iter()
+            .filter(|file| !excluded.iter().any(|dir| file.starts_with(dir)))
+            .collect();
+        expected.sort();
+        assert_eq!(listed, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrepresentable_paths_are_reported_and_kept_in_backups() {
+        let fixture = Fixture::new(&["ok/package.json", "ok/node_modules/x"]);
+        fixture.write("a\nb/package.json", "{}");
+        fixture.write("a\nb/node_modules/x", "x");
+        fixture.write("back\\slash/package.json", "{}");
+        fixture.write("back\\slash/node_modules/x", "x");
+        let output = fixture.run(&["exclusions"]);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(stdout(&output), "/back\\\\slash/node_modules/**\n/ok/node_modules/**\n");
+        assert!(stderr(&output).contains("control character"), "{}", stderr(&output));
     }
 
     #[test]
     fn empty_selections_are_empty() {
         let fixture = Fixture::new(&["x"]);
         assert_eq!(export(&fixture, &[]), "");
-        assert_eq!(export(&fixture, &["--format", "robocopy"]), "");
     }
 
     #[test]
-    fn files_are_replaced_only_by_complete_exports() {
+    fn incomplete_lists_are_still_written_but_fail() {
         let fixture = Fixture::new(PROJECTS);
         let file = fixture.outside().join("out.txt");
         let name = file.to_str().expect("UTF-8");
         fs::write(&file, "old").expect("file");
         assert_eq!(export(&fixture, &["--output", name]), "");
-        let content = fs::read_to_string(&file).expect("export");
-        assert_eq!(content.lines().count(), 2);
+        assert_eq!(
+            fs::read_to_string(&file).expect("list"),
+            "/a b/target/**\n/ñ/node_modules/**\n"
+        );
 
         let locked = fixture.root().join("ñ").join("node_modules").join("x");
         if deny_listing(&locked) {
-            let run = |args: &[&str]| fixture.run(&[&["exclusions"], args].concat());
-            let outputs = [
-                run(&[]),
-                run(&["--format", "robocopy"]),
-                run(&["--output", name]),
-                run(&["--format", "json", "--output", name]),
-            ];
-            let json = run(&["--format", "json"]);
+            let to_file = fixture.run(&["exclusions", "--output", name]);
+            let to_stdout = fixture.run(&["exclusions"]);
             allow_listing(&locked);
-            for output in outputs {
+            for output in [&to_file, &to_stdout] {
                 assert_eq!(output.status.code(), Some(2));
-                assert!(output.stdout.is_empty());
+                assert!(stderr(output).contains("incomplete"), "{}", stderr(output));
             }
-            assert_eq!(fs::read_to_string(&file).expect("export"), content);
-            assert_eq!(json.status.code(), Some(2));
-            let json: Value = serde_json::from_slice(&json.stdout).expect("JSON");
-            assert_eq!(json["complete"], false);
+            // The unreadable artifact stays in backups; nothing stale is left in place.
+            assert_eq!(stdout(&to_stdout), "/a b/target/**\n");
+            assert_eq!(fs::read_to_string(&file).expect("list"), "/a b/target/**\n");
         }
         allow_listing(&locked);
+        let broken = Fixture::new(&["p/Cargo.toml", "p/target/CACHEDIR.TAG"]);
+        broken.policy(&["p"], "exclude_artifacts = maybe");
+        let output = broken.run(&["exclusions"]);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(stdout(&output), "");
+
         let missing = fixture.outside().join("missing").join("x");
         let output = fixture.run(&["exclusions", "--output", missing.to_str().expect("UTF-8")]);
         assert_eq!(output.status.code(), Some(1));
         let leftovers = fs::read_dir(fixture.outside()).expect("directory").count();
         assert_eq!(leftovers, 1, "temporary files were left behind");
-    }
-
-    #[test]
-    fn long_or_unsafe_robocopy_fragments_are_not_silent() {
-        let fixture = Fixture::new(&[]);
-        for index in 0..60 {
-            let name = format!("{index:02}{}", "d".repeat(100));
-            fixture.write(&format!("{name}/package.json"), "{}");
-            fixture.write(&format!("{name}/node_modules/"), "");
-        }
-        let output = fixture.run(&["exclusions", "--format", "robocopy"]);
-        assert_eq!(output.status.code(), Some(0));
-        assert!(stderr(&output).contains("too long"));
-        assert_eq!(stdout(&output).matches("node_modules").count(), 60);
-
-        let fixture = Fixture::new(&["100%/package.json", "100%/node_modules/x"]);
-        let output = fixture.run(&["exclusions", "--format", "robocopy"]);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        assert!(export(&fixture, &[]).contains("100%"));
     }
 }

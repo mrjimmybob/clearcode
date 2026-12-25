@@ -144,6 +144,23 @@ impl Fixture {
         fs::write(target, content).expect("file");
     }
 
+    /// Writes a `.clearcode` policy into each root-relative project directory ("" is the root).
+    pub fn policy(&self, projects: &[&str], content: &str) {
+        for project in projects {
+            let path = if project.is_empty() {
+                ".clearcode".to_owned()
+            } else {
+                format!("{project}/.clearcode")
+            };
+            self.write(&path, content);
+        }
+    }
+
+    /// Permits cleanup of the given projects, as `clearcode setup --clean` would.
+    pub fn permit(&self, projects: &[&str]) {
+        self.policy(projects, "cleanup = true\nexclude_artifacts = true\n");
+    }
+
     pub fn user_config(&self, content: &str) {
         let directory = self.path.join("config").join("clearcode");
         fs::create_dir_all(&directory).expect("directory");
@@ -151,9 +168,11 @@ impl Fixture {
     }
 
     /// Prepares the production executable with an isolated user configuration.
+    ///
+    /// Commands that remove files or replace policy files run only in a disposable environment.
     pub fn command(&self, args: &[&str]) -> Command {
-        let is_apply = args.contains(&"apply") || args.contains(&"--apply");
-        assert!(!is_apply || is_disposable_environment(), "refusing to run {args:?} here");
+        let is_writing = ["apply", "--apply", "setup"].iter().any(|word| args.contains(word));
+        assert!(!is_writing || is_disposable_environment(), "refusing to run {args:?} here");
         let config = self.path.join("config");
         // The sandbox script runs prebuilt files from another location.
         let program =

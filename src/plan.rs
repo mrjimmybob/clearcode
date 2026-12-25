@@ -2,7 +2,8 @@
 //!
 //! A plan is the only input of destructive cleanup. It lists exact directories found by an earlier
 //! scan; applying it never looks for more. Plans are plain JSON that anyone can edit, so a loaded
-//! plan is treated as untrusted and grants no permission by itself.
+//! plan is treated as untrusted and grants no permission by itself. It holds only candidates that
+//! project policies permitted when it was made; those policies are read again before removal.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -77,7 +78,12 @@ impl CleanupPlan {
             root: display_path(&result.root)?,
             complete: result.complete,
             exclusions: excluded.map(|note| display_path(&note.path)).collect::<Result<_>>()?,
-            candidates: result.candidates.iter().map(planned).collect::<Result<_>>()?,
+            candidates: result
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.cleanup_refusal.is_none())
+                .map(planned)
+                .collect::<Result<_>>()?,
         })
     }
 

@@ -1,6 +1,8 @@
 //! Direct removal of confirmed artifact directories.
 //!
-//! Every candidate is authorized, and verified again immediately before it is removed. Links inside it are
+//! Every candidate is authorized, and verified again immediately before it is removed. The policy
+//! file of its owning project, found again on disk, is read again last of all and must say
+//! `cleanup = true`: a plan never carries permission. Links inside it are
 //! unlinked, never followed. Permissions, ownership and processes are left alone: whatever cannot
 //! be removed is reported.
 
@@ -13,6 +15,7 @@ use rayon::prelude::*;
 use crate::authorization::{Authorizer, refusal};
 use crate::discovery::Expected;
 use crate::fs_safety::{Entry, EntryKind, Identity, Listing};
+use crate::policy;
 use crate::scan::{Scanner, Verification};
 
 /// What happened to one candidate or native operation.
@@ -79,12 +82,20 @@ fn remove_one(scanner: &Scanner<'_>, authorizer: &Authorizer, expected: &Expecte
         Verification::Gone => return Outcome::new(path, Status::AlreadyGone, Vec::new()),
         Verification::Changed(reason) => return skip(reason),
     };
+    // The owner and scope were found again on disk; the plan's project is not trusted.
+    if let Some(refusal) = &current.cleanup_refusal {
+        return skip(format!("no cleanup permission: {}", refusal.message));
+    }
     // Verifying a large tree takes time, so these checks come last, right before removal.
     if let Err(reason) = authorizer.check_on_disk(path) {
         return skip(reason);
     }
     if !Identity::of(path).is_ok_and(|identity| identity == expected.identity) {
         return skip("changed while it was being verified".into());
+    }
+    // Mandatory and last: the owning project must permit removal right now.
+    if let Err(reason) = policy::confirm_cleanup(current.owner()) {
+        return skip(reason);
     }
     let mut failures = Failures::default();
     remove_candidate(path, &mut failures);

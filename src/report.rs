@@ -13,12 +13,15 @@ use crate::discovery::{Candidate, Category, Note, Project};
 use crate::fs_safety::{display_path, strip_verbatim};
 use crate::native::Plan;
 use crate::plan::LoadedPlan;
+use crate::policy::{Local, Reason, Refusal, Status as PolicyStatus, Written};
 use crate::scan::ScanResult;
 use crate::technology::Technology;
 
 const SCHEMA_VERSION: u32 = 1;
 /// Issues printed without `--verbose`.
 const ISSUE_LIMIT: usize = 20;
+/// Appended to totals of an incomplete result.
+const PARTIAL: &str = " (partial: some paths were unreadable or some policies invalid)";
 
 /// Serializable result of `scan`.
 #[derive(Debug, Serialize)]
@@ -51,6 +54,9 @@ pub struct ProjectsReport {
 }
 
 /// Totals of a `scan` report. Bytes, files and directories always describe the whole root.
+///
+/// `candidates` are all detected artifacts. The eligible and excludable totals are the subsets
+/// that cleanup and backup exclusion would currently select; retained artifacts are in neither.
 #[derive(Debug, Serialize)]
 pub struct Totals {
     pub bytes: u64,
@@ -60,6 +66,10 @@ pub struct Totals {
     pub candidate_bytes: u64,
     pub candidate_files: u64,
     pub candidates: u64,
+    pub cleanup_eligible: u64,
+    pub cleanup_eligible_bytes: u64,
+    pub backup_excludable: u64,
+    pub backup_excludable_bytes: u64,
     pub remaining_bytes: u64,
 }
 
@@ -67,6 +77,10 @@ pub struct Totals {
 #[derive(Debug, Serialize)]
 pub struct ProjectTotals {
     pub projects: u64,
+    /// Projects with a valid policy file of their own.
+    pub configured: u64,
+    pub unconfigured: u64,
+    pub invalid_policies: u64,
 }
 
 /// A project root.
@@ -75,9 +89,53 @@ pub struct ProjectEntry {
     pub path: String,
     pub technologies: Vec<Technology>,
     pub markers: Vec<String>,
+    pub policy: PolicyEntry,
 }
 
-/// A selected artifact directory.
+/// The effective policy of a project.
+#[derive(Debug, Serialize)]
+pub struct PolicyEntry {
+    pub status: PolicyStatus,
+    pub cleanup: bool,
+    pub exclude_artifacts: bool,
+    /// The project whose policy supplied `exclude_artifacts`, if it was inherited.
+    pub inherited_from: Option<String>,
+    /// Why the policy file is invalid.
+    pub error: Option<String>,
+}
+
+/// Whether an operation may select an artifact, and why not.
+#[derive(Debug, Serialize)]
+pub struct Decision {
+    pub permitted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Reason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl Decision {
+    fn new(refusal: Option<&Refusal>) -> Self {
+        Self {
+            permitted: refusal.is_none(),
+            reason: refusal.map(|refusal| refusal.reason),
+            message: refusal.map(|refusal| refusal.message.clone()),
+        }
+    }
+
+    /// A short label for text output.
+    fn label(&self) -> &'static str {
+        match self.reason {
+            None => "permitted",
+            Some(Reason::Unconfigured) => "no project policy",
+            Some(Reason::Disabled) => "not enabled by project policy",
+            Some(Reason::InvalidPolicy) => "invalid project policy",
+            Some(Reason::ProtectedLocation) => "protected location",
+        }
+    }
+}
+
+/// A detected artifact directory.
 #[derive(Debug, Serialize)]
 pub struct CandidateEntry {
     pub path: String,
@@ -88,6 +146,10 @@ pub struct CandidateEntry {
     pub reasons: Vec<String>,
     pub bytes: u64,
     pub files: u64,
+    /// Whether project policies and protected locations permit removing it.
+    pub cleanup: Decision,
+    /// Whether project policies permit excluding it from backups.
+    pub backup_exclusion: Decision,
 }
 
 /// Candidates grouped by primary technology and artifact.
@@ -118,6 +180,8 @@ impl ScanReport {
         let candidates = convert(&result.candidates, candidate_entry)?;
         let breakdown = breakdown(&candidates);
         let candidate_bytes = candidates.iter().map(|c| c.bytes).sum();
+        let eligible = || candidates.iter().filter(|c| c.cleanup.permitted);
+        let excludable = || candidates.iter().filter(|c| c.backup_exclusion.permitted);
         Ok(Self {
             schema_version: SCHEMA_VERSION,
             root: display_path(&result.root)?,
@@ -131,6 +195,10 @@ impl ScanReport {
                 candidate_bytes,
                 candidate_files: candidates.iter().map(|c| c.files).sum(),
                 candidates: candidates.len() as u64,
+                cleanup_eligible: eligible().count() as u64,
+                cleanup_eligible_bytes: eligible().map(|c| c.bytes).sum(),
+                backup_excludable: excludable().count() as u64,
+                backup_excludable_bytes: excludable().map(|c| c.bytes).sum(),
                 remaining_bytes: result.bytes.saturating_sub(candidate_bytes),
             },
             projects_by_technology: count_projects(result),
@@ -145,7 +213,7 @@ impl ScanReport {
     /// Writes the human-readable report.
     pub fn write_text(&self, out: &mut dyn Write, top: usize, verbose: bool) -> io::Result<()> {
         let totals = &self.totals;
-        let partial = if self.complete { "" } else { " (partial: some paths were unreadable)" };
+        let partial = self.partial();
         writeln!(out, "Root: {}", self.root)?;
         writeln!(out, "Projects: {}", count(totals.projects))?;
         writeln!(
@@ -157,8 +225,20 @@ impl ScanReport {
         )?;
         self.write_technologies(out)?;
         self.write_breakdown(out)?;
-        writeln!(out, "Total reclaimable: {}{partial}", size(totals.candidate_bytes))?;
-        writeln!(out, "Remaining:         {}{partial}", size(totals.remaining_bytes))?;
+        let line = |label: &str, bytes: u64, number: u64| {
+            format!("{label:<20}{:>10} in {} directories{partial}", size(bytes), count(number))
+        };
+        writeln!(
+            out,
+            "{}",
+            line("Detected artifacts:", totals.candidate_bytes, totals.candidates)
+        )?;
+        let (eligible, eligible_bytes) = (totals.cleanup_eligible, totals.cleanup_eligible_bytes);
+        writeln!(out, "{}", line("Cleanup eligible:", eligible_bytes, eligible))?;
+        let (excludable, excludable_bytes) =
+            (totals.backup_excludable, totals.backup_excludable_bytes);
+        writeln!(out, "{}", line("Backup excludable:", excludable_bytes, excludable))?;
+        writeln!(out, "{:<20}{:>10}{partial}", "Remaining:", size(totals.remaining_bytes))?;
         self.write_largest(out, top)?;
         if verbose {
             self.write_details(out)?;
@@ -170,12 +250,15 @@ impl ScanReport {
         writeln!(out, "\nScan {state} in {seconds:.1}s. No files removed.")
     }
 
-    /// Writes the list of directories that direct cleanup selects.
+    /// Writes the directories that direct cleanup selects, then those it retains.
     pub fn write_cleanup_preview(&self, out: &mut dyn Write, verbose: bool) -> io::Result<()> {
         writeln!(out, "Root: {}\n", self.root)?;
         let mut candidates: Vec<_> = self.candidates.iter().collect();
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.bytes));
-        for candidate in candidates {
+        let (selected, retained): (Vec<_>, Vec<_>) =
+            candidates.into_iter().partition(|candidate| candidate.cleanup.permitted);
+        writeln!(out, "Cleanup candidates:")?;
+        for candidate in &selected {
             let evidence = candidate.reasons.last().map_or("", String::as_str);
             let technology = candidate.technology.label();
             let size = size(candidate.bytes);
@@ -185,22 +268,55 @@ impl ScanReport {
                 writeln!(out, "{:>10}  evidence: {}", "", candidate.reasons.join("; "))?;
             }
         }
+        if selected.is_empty() {
+            writeln!(out, "{:>10}  none", "")?;
+        }
+        if !retained.is_empty() {
+            writeln!(out, "\nRetained, not eligible for cleanup:")?;
+        }
+        for candidate in &retained {
+            let decision = &candidate.cleanup;
+            let why = match (&decision.message, verbose) {
+                (Some(message), true) => message.as_str(),
+                _ => decision.label(),
+            };
+            writeln!(out, "{:>10}  {}  [retained: {why}]", size(candidate.bytes), candidate.path)?;
+        }
         if verbose {
             writeln!(out, "\nSkipped paths:")?;
             for note in &self.skipped {
                 writeln!(out, "  {}  [{}]", note.path, note.message)?;
             }
         }
-        let totals = &self.totals;
-        let partial = if self.complete { "" } else { " (partial: some paths were unreadable)" };
+        let partial = self.partial();
+        let sum = |list: &[&CandidateEntry], value: fn(&CandidateEntry) -> u64| {
+            list.iter().map(|candidate| value(candidate)).sum::<u64>()
+        };
         writeln!(
             out,
             "\nSelected: {} directories, {} files, {}{partial}",
-            count(totals.candidates),
-            count(totals.candidate_files),
-            size(totals.candidate_bytes)
+            count(selected.len() as u64),
+            count(sum(&selected, |c| c.files)),
+            size(sum(&selected, |c| c.bytes))
+        )?;
+        let mut reasons: BTreeMap<&str, u64> = BTreeMap::new();
+        for candidate in &retained {
+            *reasons.entry(candidate.cleanup.label()).or_default() += 1;
+        }
+        let reasons: Vec<_> = reasons.iter().map(|(why, n)| format!("{why}: {n}")).collect();
+        let reasons =
+            if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join(", ")) };
+        writeln!(
+            out,
+            "Retained: {} directories, {}{reasons}",
+            count(retained.len() as u64),
+            size(sum(&retained, |c| c.bytes))
         )?;
         writeln!(out, "Preview only. No files removed.")
+    }
+
+    fn partial(&self) -> &'static str {
+        if self.complete { "" } else { PARTIAL }
     }
 
     fn write_technologies(&self, out: &mut dyn Write) -> io::Result<()> {
@@ -220,7 +336,7 @@ impl ScanReport {
         }
         let mut rows: Vec<_> = rows.into_iter().collect();
         rows.sort_by_key(|(technology, row)| (std::cmp::Reverse(row[3]), *technology));
-        let mut table = table(&["Technology", "Projects", "Candidates", "Files", "Reclaimable"], 1);
+        let mut table = table(&["Technology", "Projects", "Artifacts", "Files", "Detected"], 1);
         for (technology, [projects, candidates, files, bytes]) in rows {
             table.add_row([
                 technology.label().to_owned(),
@@ -239,7 +355,7 @@ impl ScanReport {
         }
         let mut rows: Vec<_> = self.breakdown.iter().collect();
         rows.sort_by_key(|entry| std::cmp::Reverse(entry.bytes));
-        let mut table = table(&["Artifact", "Technology", "Candidates", "Files", "Size"], 2);
+        let mut table = table(&["Artifact", "Technology", "Directories", "Files", "Size"], 2);
         for entry in rows {
             table.add_row([
                 entry.artifact.clone(),
@@ -259,7 +375,7 @@ impl ScanReport {
         if largest.is_empty() {
             return Ok(());
         }
-        writeln!(out, "Largest candidates:")?;
+        writeln!(out, "Largest artifacts:")?;
         for candidate in largest {
             let evidence = candidate.reasons.last().map_or("", String::as_str);
             writeln!(
@@ -270,15 +386,23 @@ impl ScanReport {
                 candidate.technology.label()
             )?;
             writeln!(out, "  {:>10}  owner: {}", "", candidate.project)?;
+            writeln!(out, "  {:>10}  {}", "", decisions(candidate))?;
         }
         Ok(())
     }
 
     fn write_details(&self, out: &mut dyn Write) -> io::Result<()> {
-        writeln!(out, "\nAll candidates:")?;
+        writeln!(out, "\nAll artifacts:")?;
         for candidate in &self.candidates {
             writeln!(out, "  {}  ({})", candidate.path, size(candidate.bytes))?;
             writeln!(out, "    evidence: {}", candidate.reasons.join("; "))?;
+            for (operation, decision) in
+                [("cleanup", &candidate.cleanup), ("backup exclusion", &candidate.backup_exclusion)]
+            {
+                if let Some(message) = &decision.message {
+                    writeln!(out, "    {operation} retained: {message}")?;
+                }
+            }
         }
         writeln!(out, "\nSkipped paths:")?;
         for note in &self.skipped {
@@ -291,12 +415,21 @@ impl ScanReport {
 impl ProjectsReport {
     /// Builds the report. Fails if a reported path is not valid UTF-8.
     pub fn new(result: &ScanResult) -> Result<Self> {
+        let with_status = |status| {
+            result.projects.iter().filter(|project| project.policy.status() == status).count()
+                as u64
+        };
         Ok(Self {
             schema_version: SCHEMA_VERSION,
             root: display_path(&result.root)?,
             complete: result.complete,
             duration_ms: millis(result),
-            totals: ProjectTotals { projects: result.projects.len() as u64 },
+            totals: ProjectTotals {
+                projects: result.projects.len() as u64,
+                configured: with_status(PolicyStatus::Configured),
+                unconfigured: with_status(PolicyStatus::Unconfigured),
+                invalid_policies: with_status(PolicyStatus::Invalid),
+            },
             projects_by_technology: count_projects(result),
             projects: convert(&result.projects, |project| project_entry(project))?,
             issues: convert(&result.issues, note_entry)?,
@@ -310,10 +443,91 @@ impl ProjectsReport {
             let technologies: Vec<_> = project.technologies.iter().map(|t| t.label()).collect();
             let markers = project.markers.join(", ");
             writeln!(out, "  {}  [{}]  {markers}", project.path, technologies.join(", "))?;
+            let policy = &project.policy;
+            let yes_no = |value: bool| if value { "yes" } else { "no" };
+            let status = match policy.status {
+                PolicyStatus::Unconfigured => "unconfigured",
+                PolicyStatus::Configured => "configured",
+                PolicyStatus::Invalid => "INVALID",
+            };
+            let inherited = policy
+                .inherited_from
+                .as_ref()
+                .map_or(String::new(), |parent| format!(" (inherited from {parent})"));
+            writeln!(
+                out,
+                "      policy: {status} | cleanup: {} | exclude artifacts from backups: {}{inherited}",
+                yes_no(policy.cleanup),
+                yes_no(policy.exclude_artifacts)
+            )?;
+            if let Some(error) = &policy.error {
+                writeln!(out, "      error: {error}")?;
+            }
         }
-        let partial = if self.complete { "" } else { " (partial: some paths were unreadable)" };
-        writeln!(out, "Projects: {}{partial}", count(self.totals.projects))
+        let partial = if self.complete { "" } else { PARTIAL };
+        let totals = &self.totals;
+        writeln!(
+            out,
+            "Projects: {}{partial} | configured: {} | unconfigured: {} | invalid policies: {}",
+            count(totals.projects),
+            count(totals.configured),
+            count(totals.unconfigured),
+            count(totals.invalid_policies)
+        )
     }
+}
+
+/// Both decisions of an artifact in one line.
+fn decisions(candidate: &CandidateEntry) -> String {
+    let backup = if candidate.backup_exclusion.permitted {
+        "excluded"
+    } else {
+        candidate.backup_exclusion.label()
+    };
+    let cleanup = if candidate.cleanup.permitted { "eligible" } else { candidate.cleanup.label() };
+    format!("cleanup: {cleanup} | backup exclusion: {backup}")
+}
+
+/// Writes the results of `setup`.
+pub fn write_setup(
+    out: &mut dyn Write,
+    settings: &str,
+    results: &[(String, Result<Written, String>)],
+    verbose: bool,
+) -> io::Result<()> {
+    writeln!(out, "Writing {settings}")?;
+    for (path, result) in results {
+        let status = match result {
+            Ok(Written::Created) => "created",
+            Ok(Written::Updated) => "updated",
+            Ok(Written::Unchanged) => "unchanged",
+            Err(_) => "FAILED",
+        };
+        if verbose || result.is_err() {
+            writeln!(out, "{status}: {path}")?;
+        }
+        if let Err(error) = result {
+            writeln!(out, "  {error}")?;
+        }
+    }
+    let number = |wanted: Option<Written>| {
+        let matches = |result: &&(String, Result<Written, String>)| match (&result.1, wanted) {
+            (Ok(written), Some(wanted)) => *written == wanted,
+            (Err(_), None) => true,
+            _ => false,
+        };
+        count(results.iter().filter(matches).count() as u64)
+    };
+    writeln!(
+        out,
+        "\nPolicies: {} | Created: {} | Updated: {} | Unchanged: {} | Failed: {}",
+        count(results.len() as u64),
+        number(Some(Written::Created)),
+        number(Some(Written::Updated)),
+        number(Some(Written::Unchanged)),
+        number(None)
+    )?;
+    writeln!(out, "Only policy files were written. No build data was removed.")
 }
 
 /// Prints why candidates of a plan are not authorized.
@@ -430,10 +644,21 @@ fn project_entry(project: &Project) -> Result<ProjectEntry> {
     let mut markers: Vec<_> = project.markers.iter().map(|(_, marker)| marker.clone()).collect();
     markers.sort();
     markers.dedup();
+    let policy = &project.policy;
     Ok(ProjectEntry {
         path: display_path(&project.path)?,
         technologies: project.technologies(),
         markers,
+        policy: PolicyEntry {
+            status: policy.status(),
+            cleanup: policy.cleanup,
+            exclude_artifacts: policy.exclude_artifacts,
+            inherited_from: policy.inherited_from.as_deref().map(display_path).transpose()?,
+            error: match &policy.local {
+                Local::Invalid(error) => Some(error.clone()),
+                _ => None,
+            },
+        },
     })
 }
 
@@ -459,6 +684,8 @@ fn candidate_entry(candidate: &Candidate) -> Result<CandidateEntry> {
         reasons,
         bytes: candidate.bytes,
         files: candidate.files,
+        cleanup: Decision::new(candidate.cleanup_refusal.as_ref()),
+        backup_exclusion: Decision::new(candidate.exclusion_refusal.as_ref()),
     })
 }
 

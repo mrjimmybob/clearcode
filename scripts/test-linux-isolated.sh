@@ -27,11 +27,16 @@ exec "$engine" run --rm \
         chown -R tester /fixtures /mounts
         chown tester /work /work/target /cargo
         rustup component add clippy rustfmt >/dev/null 2>&1
+        # Rclone checks that exclusion lists match exactly what they should.
+        apt-get update -qq >/dev/null
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone >/dev/null
+        rclone version | head -n 1
         # An ordinary user, so that permission checks behave as they do for real users.
         exec su tester -c "
             set -eu
             export PATH=$PATH CARGO_HOME=/cargo
             export CLEARCODE_FIXTURES=/fixtures CLEARCODE_TEST_MOUNT=/mounts/projects
+            export CLEARCODE_REQUIRE_RCLONE=1
             cd /work
             cargo clippy --quiet --all-targets -- -D warnings
             cargo test --quiet --no-fail-fast

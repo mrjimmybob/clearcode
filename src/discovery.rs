@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::config::CustomRule;
 use crate::fs_safety::{EntryKind, Identity, Listing, is_git_metadata, same_name};
+use crate::policy::{self, Policy, Refusal};
 use crate::rules::{self, RuleMatch, has_extension};
 use crate::technology::Technology;
 
@@ -32,6 +33,8 @@ pub struct Project {
     pub custom_rules: Vec<usize>,
     /// Build directories named by CMake presets, with the preset name.
     pub preset_dirs: Vec<(PathBuf, String)>,
+    /// Effective cleanup and backup policy.
+    pub policy: Policy,
 }
 
 impl Project {
@@ -80,12 +83,23 @@ pub struct Candidate {
     pub primary: usize,
     pub bytes: u64,
     pub files: u64,
+    /// Every detected project enclosing the candidate, nearest first.
+    pub projects: Vec<Arc<Project>>,
+    /// Why project policies forbid removing it, if they do.
+    pub cleanup_refusal: Option<Refusal>,
+    /// Why project policies keep it in backups, if they do.
+    pub exclusion_refusal: Option<Refusal>,
 }
 
 impl Candidate {
     /// The most specific selected rule match.
     pub fn primary(&self) -> &RuleMatch {
         &self.matches[self.primary]
+    }
+
+    /// The project whose own policy decides whether this candidate may be removed.
+    pub fn owner(&self) -> &Project {
+        &self.primary().owner
     }
 
     /// What has to hold for this candidate to be removed later.
@@ -139,6 +153,8 @@ pub enum Category {
     Protected,
     /// A rule almost matched.
     Ambiguous,
+    /// A project policy file is invalid or unreadable, or is not in a project root.
+    Policy,
 }
 
 /// Restricts which artifacts become candidates. Empty lists select everything.
@@ -282,7 +298,13 @@ impl Walker<'_> {
 
         // Taken before the contents are inspected, so a later replacement cannot go unnoticed.
         let identity = (region != outer).then(|| Identity::of(&path));
-        let project = (region == Region::Source).then(|| self.detect(&path, &listing)).flatten();
+        let project =
+            (region == Region::Source).then(|| self.detect(&path, &listing, parent)).flatten();
+        if region == Region::Source && project.is_none() && has_policy_file(&listing) {
+            let message =
+                format!("ignored: {} only applies in a detected project root", policy::FILE_NAME);
+            self.skip(path.join(policy::FILE_NAME), Category::Policy, message);
+        }
         let (tree, children) = self.inspect_entries(&path, &listing, region);
         self.progress.directories.fetch_add(1, Ordering::Relaxed);
         self.progress.files.fetch_add(tree.files, Ordering::Relaxed);
@@ -296,7 +318,8 @@ impl Walker<'_> {
         let tree = tree.merge(below);
 
         if let Some(identity) = identity {
-            self.finish_artifact(path, identity, region, matches, &tree);
+            let projects = parent.map(|p| p.projects().cloned().collect()).unwrap_or_default();
+            self.finish_artifact(path, identity, region, matches, projects, &tree);
         }
         tree
     }
@@ -334,7 +357,8 @@ impl Walker<'_> {
         if !is_open || is_blocked {
             return Ok(false);
         }
-        let project = (region == Region::Source).then(|| self.detect(&path, &listing)).flatten();
+        let project =
+            (region == Region::Source).then(|| self.detect(&path, &listing, parent)).flatten();
         let frame = Frame { listing: &listing, project, parent };
         self.follow(path.join(next), rest, Some(&frame), region)
     }
@@ -396,6 +420,10 @@ impl Walker<'_> {
             }
         };
         for entry in &listing.entries {
+            if region != Region::Source && is_policy_name(&entry.name) {
+                // A project that discovery cannot see inside an artifact states its own policy.
+                tree.flag(path.join(&entry.name), "is a project policy file");
+            }
             if is_git_metadata(&entry.name) {
                 note(&entry.name, Category::GitMetadata, "Git metadata is never inspected");
                 tree.flag(path.join(&entry.name), "is Git metadata");
@@ -442,6 +470,7 @@ impl Walker<'_> {
         identity: io::Result<Identity>,
         region: Region,
         mut matches: Vec<RuleMatch>,
+        projects: Vec<Arc<Project>>,
         tree: &Subtree,
     ) {
         if tree.links > 0 {
@@ -468,11 +497,29 @@ impl Walker<'_> {
         matches.sort_by_key(RuleMatch::precedence);
         let primary = matches.iter().position(|m| self.selection.selects(m)).unwrap_or(0);
         let (bytes, files) = (tree.bytes, tree.files);
-        let candidate = Candidate { path, identity, matches, primary, bytes, files };
+        let owner = &matches[primary].owner;
+        let cleanup_refusal = policy::cleanup_refusal(owner);
+        let exclusion_refusal = policy::exclusion_refusal(policy::scope(&projects, owner));
+        let candidate = Candidate {
+            path,
+            identity,
+            matches,
+            primary,
+            bytes,
+            files,
+            projects,
+            cleanup_refusal,
+            exclusion_refusal,
+        };
         self.record(|findings| findings.candidates.push(candidate));
     }
 
-    fn detect(&self, path: &Path, listing: &Listing) -> Option<Arc<Project>> {
+    fn detect(
+        &self,
+        path: &Path,
+        listing: &Listing,
+        parent: Option<&Frame<'_>>,
+    ) -> Option<Arc<Project>> {
         let mut project = Project {
             path: path.to_path_buf(),
             markers: project_markers(listing),
@@ -497,6 +544,14 @@ impl Walker<'_> {
         if project.markers.is_empty() {
             return None;
         }
+        let local =
+            if has_policy_file(listing) { policy::read(path) } else { policy::Local::Missing };
+        if let policy::Local::Invalid(error) = &local {
+            let message = format!("policy grants nothing and keeps artifacts in backups: {error}");
+            self.issue(&path.join(policy::FILE_NAME), Category::Policy, message);
+        }
+        let enclosing = parent.into_iter().flat_map(Frame::projects).map(|project| &**project);
+        project.policy = Policy::resolve(local, enclosing);
         let project = Arc::new(project);
         self.record(|findings| findings.projects.push(Arc::clone(&project)));
         Some(project)
@@ -561,6 +616,15 @@ impl Walker<'_> {
     fn record(&self, update: impl FnOnce(&mut Findings)) {
         update(&mut self.findings.lock().unwrap_or_else(PoisonError::into_inner));
     }
+}
+
+/// Whether a directory has an entry that could be a policy file, of any type and letter case.
+fn has_policy_file(listing: &Listing) -> bool {
+    listing.entries.iter().any(|entry| is_policy_name(&entry.name))
+}
+
+fn is_policy_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| same_name(name, policy::FILE_NAME))
 }
 
 /// Built-in project markers among a directory's files, sorted by technology.

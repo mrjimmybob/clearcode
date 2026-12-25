@@ -160,7 +160,11 @@ impl<'a> Scanner<'a> {
             notes.sort_by(|a, b| (&a.path, &a.message).cmp(&(&b.path, &b.message)));
         }
         Ok(ScanResult {
-            complete: !found.issues.iter().any(|issue| issue.category == Category::Access),
+            // An invalid policy is evaluated conservatively, but the result is not what was asked.
+            complete: !found
+                .issues
+                .iter()
+                .any(|issue| matches!(issue.category, Category::Access | Category::Policy)),
             root: self.root.clone(),
             duration: started.elapsed(),
             bytes: totals.bytes,

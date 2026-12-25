@@ -17,6 +17,7 @@ use anyhow::Result;
 use crate::cleanup::{Outcome, Status, measure};
 use crate::discovery::{Candidate, Category, Note, Project};
 use crate::fs_safety::{display_path, lexical_join, strip_verbatim};
+use crate::policy;
 use crate::rules::has_extension;
 use crate::scan::{ScanResult, Scanner, Verification};
 use crate::technology::Technology;
@@ -81,6 +82,10 @@ impl<'a> Plan<'a> {
     pub fn new(result: &'a ScanResult) -> Result<Self> {
         let mut plan = Self::default();
         for candidate in &result.candidates {
+            if let Some(refusal) = &candidate.cleanup_refusal {
+                plan.unsupported.push((candidate, format!("retained: {}", refusal.message)));
+                continue;
+            }
             let owner: &'a Project = &candidate.primary().owner;
             let planned = invocations(candidate, owner)?.and_then(|(invocations, scope)| {
                 match obstacle(result, candidate, scope) {
@@ -315,6 +320,13 @@ fn run_one(
     }
     if current.is_empty() {
         return finish(Status::AlreadyGone, Vec::new());
+    }
+    // The same mandatory permission check as direct removal, right before anything runs.
+    for candidate in &current {
+        if let Err(reason) = policy::confirm_cleanup(candidate.owner()) {
+            let path = strip_verbatim(&candidate.path.to_string_lossy());
+            return finish(Status::Skipped, vec![format!("{path}: {reason}")]);
+        }
     }
 
     let mut status = Status::Done;

@@ -9,23 +9,26 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Serialize;
 
 use crate::authorization::{Authorizer, ProtectedLocations};
 use crate::cleanup::{self, Outcome, Status};
 use crate::config::Config;
-use crate::discovery::{Candidate, Category, Note, Progress};
-use crate::exclusions::{self, ExportFormat};
-use crate::fs_safety::write_atomically;
+use crate::discovery::{Candidate, Category, Progress};
+use crate::exclusions;
+use crate::fs_safety::{display_path, write_atomically};
 use crate::native;
 use crate::plan::{CleanupPlan, LoadedPlan};
+use crate::policy::{self, Reason, Refusal};
 use crate::report::{self, ProjectsReport, ScanReport};
 use crate::scan::{ScanRequest, ScanResult, Scanner};
 use crate::technology::Technology;
 
-/// Find software projects, and measure, clean or export their reproducible build artifacts.
+/// Find software projects, and measure, clean or exclude from backups their reproducible build
+/// artifacts. Each project's `.clearcode` file decides whether its artifacts may be removed and
+/// whether they are excluded from backups; `clearcode setup` writes these files.
 #[derive(Debug, Parser)]
 #[command(version, about)]
 pub struct Cli {
@@ -35,7 +38,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Measure projects and their reclaimable artifacts (read-only)
+    /// Measure projects and their artifacts, with cleanup and backup decisions (read-only)
     Scan {
         #[command(flatten)]
         common: CommonArgs,
@@ -49,7 +52,7 @@ enum Command {
         #[arg(long)]
         verbose: bool,
     },
-    /// List detected projects (read-only)
+    /// List detected projects with their policies (read-only)
     Projects {
         #[command(flatten)]
         common: CommonArgs,
@@ -57,19 +60,19 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         format: Format,
     },
-    /// Preview cleanup and optionally save it as a plan (removes nothing)
+    /// Write a .clearcode policy file into every detected project (removes nothing)
+    Setup(SetupArgs),
+    /// Preview cleanup of projects that permit it, and optionally save a plan (removes nothing)
     Clean(CleanArgs),
-    /// Permanently remove the directories in a saved plan, where the configuration allows it
+    /// Permanently remove the directories in a saved plan, where configuration and project
+    /// policies allow it
     Apply(ApplyArgs),
-    /// Export artifact directories as backup exclusions (read-only)
+    /// Write an Rclone exclusion list of artifacts that project policies exclude (read-only)
     Exclusions {
         #[command(flatten)]
         common: CommonArgs,
-        /// Output format
-        #[arg(long, value_enum, default_value_t)]
-        format: ExportFormat,
-        /// Write to this file instead of stdout
-        #[arg(long, value_name = "PATH")]
+        /// Write the list to this file instead of stdout
+        #[arg(long, value_name = "FILE")]
         output: Option<PathBuf>,
     },
 }
@@ -79,6 +82,13 @@ struct CommonArgs {
     /// Directory to scan
     #[arg(default_value = ".")]
     path: PathBuf,
+    #[command(flatten)]
+    scope: ScopeArgs,
+}
+
+/// Options that select what is scanned.
+#[derive(Debug, Args)]
+struct ScopeArgs {
     /// Use this TOML configuration file
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -122,6 +132,27 @@ struct CleanArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(ArgGroup::new("mode").args(["clean", "keep", "backup"])))]
+struct SetupArgs {
+    /// Directory whose projects, including itself and nested ones, receive a policy file
+    path: PathBuf,
+    /// Permit cleanup and exclude artifacts from backups
+    #[arg(long)]
+    clean: bool,
+    /// Keep artifacts but exclude them from backups [default]
+    #[arg(long)]
+    keep: bool,
+    /// Keep artifacts and include them in backups
+    #[arg(long)]
+    backup: bool,
+    #[command(flatten)]
+    scope: ScopeArgs,
+    /// List every project, not only failures
+    #[arg(long)]
+    verbose: bool,
+}
+
+#[derive(Debug, Args)]
 struct ApplyArgs {
     /// Cleanup plan written by `clearcode clean --save-plan`
     plan: PathBuf,
@@ -158,7 +189,8 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         }
         Some(Command::Scan { common, format, top, verbose }) => {
             let config = common.config()?;
-            let result = common.scan(&common.scanner(&config, true)?)?;
+            let mut result = common.scan(&common.scanner(&config, true)?)?;
+            mark_protected(&mut result);
             let report = ScanReport::new(&result)?;
             report::print_issues(&report.issues, verbose);
             print(format, &report, |out| report.write_text(out, top, verbose))?;
@@ -172,11 +204,10 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             print(format, &report, |out| report.write_text(out))?;
             Ok(exit_code(result.complete))
         }
+        Some(Command::Setup(arguments)) => setup(&arguments),
         Some(Command::Clean(arguments)) => clean(&arguments),
         Some(Command::Apply(arguments)) => apply(&arguments),
-        Some(Command::Exclusions { common, format, output }) => {
-            export(&common, format, output.as_deref())
-        }
+        Some(Command::Exclusions { common, output }) => export(&common, output.as_deref()),
     }
 }
 
@@ -187,7 +218,7 @@ fn clean(arguments: &CleanArgs) -> Result<ExitCode> {
     }
     let config = common.config()?;
     let mut result = common.scan(&common.scanner(&config, true)?)?;
-    set_aside_protected(&mut result)?;
+    mark_protected(&mut result);
     let report = ScanReport::new(&result)?;
     report::print_issues(&report.issues, *verbose);
     if matches!(method, Method::Native) {
@@ -208,26 +239,33 @@ fn clean(arguments: &CleanArgs) -> Result<ExitCode> {
     Ok(exit_code(result.complete))
 }
 
-/// Moves candidates in protected locations to the skipped list, so they never enter a plan.
-fn set_aside_protected(result: &mut ScanResult) -> Result<()> {
-    let protected = ProtectedLocations::detect()?;
-    let candidates = std::mem::take(&mut result.candidates);
-    for candidate in candidates {
-        match protected.reason(&candidate.path) {
-            None => result.candidates.push(candidate),
-            Some(reason) => result.skipped.push(Note {
-                message: format!("not a candidate: {reason}"),
-                category: Category::Protected,
-                path: candidate.path,
-            }),
+/// Retains candidates in protected locations, so they never enter a plan. If the protected
+/// locations cannot be determined, every candidate is retained.
+fn mark_protected(result: &mut ScanResult) {
+    let protected = ProtectedLocations::detect();
+    for candidate in &mut result.candidates {
+        let reason = match &protected {
+            Ok(protected) => protected.reason(&candidate.path),
+            Err(error) => Some(format!("protected locations cannot be determined: {error:#}")),
+        };
+        if let Some(reason) = reason {
+            candidate.cleanup_refusal = Some(Refusal::new(Reason::ProtectedLocation, reason));
         }
     }
-    result.skipped.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(())
 }
 
 /// Tells in advance whether the current configuration would let the candidates be removed.
 fn print_authorization(config: &Config, result: &ScanResult) {
+    let unconfigured = result.candidates.iter().filter(|candidate| {
+        candidate.cleanup_refusal.as_ref().is_some_and(|r| r.reason == Reason::Unconfigured)
+    });
+    if unconfigured.count() > 0 {
+        eprintln!(
+            "note: projects without a {} file keep their artifacts; `clearcode setup PATH --clean` \
+             permits cleanup",
+            policy::FILE_NAME
+        );
+    }
     let authorizer = ProtectedLocations::detect().and_then(|p| Authorizer::new(config, p));
     let refused = match authorizer {
         Err(error) => {
@@ -235,7 +273,9 @@ fn print_authorization(config: &Config, result: &ScanResult) {
             return;
         }
         Ok(authorizer) => {
-            let is_refused = |c: &&Candidate| authorizer.check_path(&c.path).is_err();
+            let is_refused = |c: &&Candidate| {
+                c.cleanup_refusal.is_none() && authorizer.check_path(&c.path).is_err()
+            };
             result.candidates.iter().filter(is_refused).count()
         }
     };
@@ -270,38 +310,95 @@ fn apply(arguments: &ApplyArgs) -> Result<ExitCode> {
     Ok(exit_code(outcomes.iter().all(is_success)))
 }
 
-fn export(common: &CommonArgs, format: ExportFormat, output: Option<&Path>) -> Result<ExitCode> {
+fn setup(arguments: &SetupArgs) -> Result<ExitCode> {
+    let SetupArgs { path, clean, keep: _, backup, scope, verbose } = arguments;
+    // The mode decides both settings; --keep is the default.
+    let (cleanup, exclude_artifacts) = match (clean, backup) {
+        (true, _) => (true, true),
+        (_, true) => (false, false),
+        _ => (false, true),
+    };
+    let content = policy::content(cleanup, exclude_artifacts);
+    let config = scope.config()?;
+    let scanner = scope.scanner(path, &config, false)?;
+    let mut result = scope.scan(&scanner)?;
+    // Existing policies are replaced, so their errors do not matter here.
+    result.issues.retain(|issue| issue.category != Category::Policy);
+    let complete = !result.issues.iter().any(|issue| issue.category == Category::Access);
+    let report = ProjectsReport::new(&result)?;
+    report::print_issues(&report.issues, *verbose);
+    let mut results = Vec::new();
+    for project in &result.projects {
+        let written = policy::write(&project.path, scanner.root(), &content);
+        results.push((display_path(&project.path)?, written));
+    }
+    let settings = format!(
+        "{} with cleanup = {cleanup}, exclude_artifacts = {exclude_artifacts}",
+        policy::FILE_NAME
+    );
+    show(|out| report::write_setup(out, &settings, &results, *verbose))?;
+    if !complete {
+        eprintln!("warning: some directories could not be read, so projects may be missing");
+    }
+    Ok(exit_code(complete && results.iter().all(|(_, written)| written.is_ok())))
+}
+
+fn export(common: &CommonArgs, output: Option<&Path>) -> Result<ExitCode> {
     let config = common.config()?;
     let result = common.scan(&common.scanner(&config, true)?)?;
     let report = ScanReport::new(&result)?;
     report::print_issues(&report.issues, false);
-    // Only JSON can say that it is partial, and a partial result never replaces a file.
-    if !result.complete && (format != ExportFormat::Json || output.is_some()) {
-        eprintln!("error: the scan is incomplete, so nothing was exported");
-        return Ok(exit_code(false));
+    let (excluded, retained): (Vec<&Candidate>, Vec<&Candidate>) =
+        result.candidates.iter().partition(|candidate| candidate.exclusion_refusal.is_none());
+    let list = exclusions::rclone(&result.root, excluded.iter().map(|c| c.path.as_path()));
+    for (path, reason) in &list.unrepresentable {
+        let path = display_path(path).unwrap_or_else(|_| path.to_string_lossy().into_owned());
+        eprintln!("error: not excluded, because no exact Rclone pattern exists: {path}: {reason}");
     }
-    let content = exclusions::render(&report, format)?;
-    if format == ExportFormat::Robocopy && exclusions::exceeds_command_limit(&content) {
-        eprintln!(
-            "warning: the fragment is too long for a normal Windows command line; use --format \
-             paths or json and split the backup by independent source subtrees"
-        );
-    }
+    // A partial list only leaves more in the backup, so it is still written.
     match output {
-        Some(path) => write_atomically(path, &content)?,
-        None => show(|out| out.write_all(content.as_bytes()))?,
+        Some(path) => write_atomically(path, &list.text)?,
+        None => show(|out| out.write_all(list.text.as_bytes()))?,
     }
-    Ok(exit_code(result.complete))
+    let bytes = |list: &[&Candidate]| list.iter().map(|candidate| candidate.bytes).sum::<u64>();
+    eprintln!(
+        "Excluded {} artifact directories ({}); {} kept in backups by project policy ({}). \
+         Use {} as the Rclone source.",
+        report::count(list.lines as u64),
+        report::size(bytes(&excluded)),
+        report::count(retained.len() as u64),
+        report::size(bytes(&retained)),
+        report.root
+    );
+    let complete = result.complete && list.unrepresentable.is_empty();
+    if !complete {
+        eprintln!("error: the exclusion list is incomplete; affected artifacts stay in backups");
+    }
+    Ok(exit_code(complete))
 }
 
 impl CommonArgs {
     fn config(&self) -> Result<Config> {
-        Config::load(self.config.as_deref())
+        self.scope.config()
     }
 
     fn scanner<'a>(&self, config: &'a Config, measure: bool) -> Result<Scanner<'a>> {
+        self.scope.scanner(&self.path, config, measure)
+    }
+
+    fn scan(&self, scanner: &Scanner<'_>) -> Result<ScanResult> {
+        self.scope.scan(scanner)
+    }
+}
+
+impl ScopeArgs {
+    fn config(&self) -> Result<Config> {
+        Config::load(self.config.as_deref())
+    }
+
+    fn scanner<'a>(&self, root: &Path, config: &'a Config, measure: bool) -> Result<Scanner<'a>> {
         let request = ScanRequest {
-            root: self.path.clone(),
+            root: root.to_path_buf(),
             languages: self.language.clone(),
             projects: self.project.clone(),
             excludes: self.exclude.clone(),
