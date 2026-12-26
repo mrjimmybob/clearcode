@@ -95,6 +95,48 @@ pub fn is_cmake_build_root(listing: &Listing) -> bool {
         && !listing.has_file("CMakeLists.txt")
 }
 
+/// Marker of a directory that holds an out-of-source CMake build tree, for example
+/// `build/CMakeCache.txt`. Such a directory is a C/C++ project even if its sources have moved.
+pub fn cmake_build_marker(dir: &str) -> String {
+    format!("{dir}/{CMAKE_CACHE}")
+}
+
+/// Checks only what can be seen without listing the directory; classification of the build
+/// directory itself still requires the full build root layout.
+pub fn looks_like_cmake_build_root(path: &Path) -> bool {
+    let is = |name: &str, dir: bool| {
+        path.join(name).symlink_metadata().is_ok_and(|m| if dir { m.is_dir() } else { m.is_file() })
+    };
+    is(CMAKE_CACHE, false)
+        && is("CMakeFiles", true)
+        && path.join("CMakeLists.txt").symlink_metadata().is_err()
+}
+
+/// Whether CMake builds below the project belong to it.
+pub fn is_cmake_project(project: &Project) -> bool {
+    project.markers_for(Technology::Cpp).iter().any(|marker| {
+        same_name(marker, "CMakeLists.txt")
+            || same_name(marker, "CMakePresets.json")
+            || marker.ends_with(&format!("/{CMAKE_CACHE}"))
+    })
+}
+
+const CMAKE_CACHE: &str = "CMakeCache.txt";
+/// Marks the root of a vcpkg checkout.
+const VCPKG_ROOT: &str = ".vcpkg-root";
+/// Marks the root of an Emscripten SDK checkout.
+const EMSDK_MANIFEST: &str = "emsdk_manifest.json";
+/// Written by `emsdk install` into each component it installs.
+const EMSDK_VERSION: &str = ".emsdk_version";
+
+fn has_marker(project: &Project, marker: &str) -> bool {
+    project.markers.iter().any(|(_, found)| same_name(found, marker))
+}
+
+fn is_archive(file: &str) -> bool {
+    has_extension(file, &["zip", "7z", "gz", "tgz", "xz", "bz2", "zst", "tar", "msi"])
+}
+
 /// Returns an unexpected project marker, meaning the directory is itself a project root.
 pub fn own_project_marker(listing: &Listing, matches: &[RuleMatch]) -> Option<String> {
     // Next.js writes its own package.json into `.next`.
@@ -139,6 +181,11 @@ impl Classifier<'_> {
             self.local(T::JavaScript, "node_modules", |_| Ok("installed packages".into()));
         } else if is(".turbo") {
             self.local(T::JavaScript, ".turbo", |c| c.turbo());
+        } else if is(".svelte-kit") {
+            self.local(T::JavaScript, ".svelte-kit", |_| {
+                let layout = ["generated", "output", "types", "ambient.d.ts", "non-ambient.d.ts"];
+                at_least(listing, 2, &layout).ok_or("no SvelteKit output layout")
+            });
         } else if is(".next") {
             self.local(T::NextJs, ".next", |_| {
                 let layout = ["cache", "server", "static", "trace", "types", "dev"];
@@ -210,6 +257,31 @@ impl Classifier<'_> {
                 let layout = ["bin", "lib", "include"].into_iter().find(|dir| listing.has_dir(dir));
                 layout.map(str::to_owned).ok_or("no Zig install layout")
             });
+        } else if is("downloads") {
+            self.sdk(VCPKG_ROOT, "downloads", |_| {
+                any_of(listing, &["tools", "temp"])
+                    .or_else(|| listing.files().find(|file| is_archive(file)).map(str::to_owned))
+                    .ok_or("no downloaded archives or tools")
+            });
+            self.sdk(EMSDK_MANIFEST, "downloads", |_| {
+                let archive = listing.files().find(|file| is_archive(file));
+                archive.map(str::to_owned).ok_or("no downloaded archives")
+            });
+        } else if is("buildtrees") {
+            self.sdk(VCPKG_ROOT, "buildtrees", |c| {
+                c.probe(1, &|file| has_extension(file, &["log"])).ok_or("no vcpkg build logs")
+            });
+        } else if is("packages") {
+            self.sdk(VCPKG_ROOT, "packages", |c| {
+                c.child_with(|package| package.has_file("BUILD_INFO"))
+                    .map(|package| format!("{package}/BUILD_INFO"))
+                    .ok_or("no staged vcpkg packages")
+            });
+        } else if is("vcpkg_installed") {
+            self.vcpkg_installed();
+        }
+        if listing.has_file(EMSDK_VERSION) {
+            self.emsdk_component();
         }
         self.cmake(name);
     }
@@ -234,6 +306,41 @@ impl Classifier<'_> {
     ) {
         let owner = self.parent.projects().find(|p| p.has(technology)).cloned();
         self.apply(owner, technology, artifact, evidence);
+    }
+
+    /// Applies a rule for a directory that an SDK or package manager manages directly in its own
+    /// root, which is recognized by `marker`.
+    fn sdk(&mut self, marker: &str, artifact: &str, evidence: impl FnOnce(&Self) -> Evidence) {
+        let owner = self.parent.project.as_ref().filter(|p| has_marker(p, marker)).cloned();
+        self.apply(owner, Technology::Cpp, artifact, evidence);
+    }
+
+    /// Packages that vcpkg installs from a project's manifest. Packages installed in classic mode
+    /// are not recorded anywhere else, so the vcpkg root's own `installed` is never a candidate.
+    fn vcpkg_installed(&mut self) {
+        let parent = self.parent;
+        let owner = parent.project.as_ref().filter(|p| p.has(Technology::Cpp));
+        let owner = owner.filter(|_| parent.listing.has_file("vcpkg.json")).cloned();
+        self.apply(owner, Technology::Cpp, "vcpkg_installed", |c| {
+            let status = Listing::read(&c.path.join("vcpkg"), false)
+                .is_ok_and(|vcpkg| c.listing.has_dir("vcpkg") && vcpkg.has_file("status"));
+            if status {
+                Ok("adjacent vcpkg.json, vcpkg/status".into())
+            } else {
+                Err("no vcpkg/status")
+            }
+        });
+    }
+
+    /// A component that emsdk installed, in its root or one level below (`node/<version>`).
+    /// Everything else in an emsdk checkout, including user files, has no version file.
+    fn emsdk_component(&mut self) {
+        let frames = std::iter::successors(Some(self.parent), |frame| frame.parent).take(2);
+        let nearest = frames.filter_map(|frame| frame.project.as_ref()).next();
+        let owner = nearest.filter(|p| has_marker(p, EMSDK_MANIFEST)).cloned();
+        self.apply(owner, Technology::Cpp, "emsdk-component", |_| {
+            Ok(format!("{EMSDK_VERSION} written by emsdk install"))
+        });
     }
 
     fn apply(
@@ -264,12 +371,8 @@ impl Classifier<'_> {
     }
 
     fn cmake(&mut self, name: &str) {
-        let is_cmake = |project: &&Arc<Project>| {
-            project.markers_for(Technology::Cpp).iter().any(|marker| {
-                same_name(marker, "CMakeLists.txt") || same_name(marker, "CMakePresets.json")
-            })
-        };
         let is_build_root = is_cmake_build_root(self.listing);
+        let is_cmake = |project: &&Arc<Project>| is_cmake_project(project);
         let Some(owner) = self.parent.projects().find(is_cmake).cloned() else { return };
         let preset = owner.preset_dirs.iter().find(|(dir, _)| dir == self.path).map(|(_, p)| p);
 

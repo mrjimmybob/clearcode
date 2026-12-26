@@ -526,6 +526,16 @@ impl Walker<'_> {
             ..Project::default()
         };
         self.detect_frameworks(&mut project, listing);
+        // An out-of-source build whose sources are elsewhere, or have moved, still needs an owner.
+        // Builds below a CMake project already belong to that project.
+        let mut enclosing = parent.into_iter().flat_map(Frame::projects);
+        if !rules::is_cmake_project(&project) && !enclosing.any(|p| rules::is_cmake_project(p)) {
+            for dir in listing.dirs() {
+                if rules::looks_like_cmake_build_root(&path.join(dir)) {
+                    project.markers.push((Technology::Cpp, rules::cmake_build_marker(dir)));
+                }
+            }
+        }
         if listing.has_file("CMakePresets.json")
             && let Some(presets) = self.read_json(&path.join("CMakePresets.json"))
         {
@@ -651,6 +661,8 @@ fn marker_technology(file: &str) -> Option<Technology> {
         ("CMakePresets.json", T::Cpp),
         ("Makefile", T::Cpp),
         ("makefile", T::Cpp),
+        (".vcpkg-root", T::Cpp),
+        ("emsdk_manifest.json", T::Cpp),
         ("pom.xml", T::Maven),
         ("build.gradle", T::Gradle),
         ("build.gradle.kts", T::Gradle),

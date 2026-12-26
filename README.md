@@ -95,7 +95,7 @@ Only `clearcode apply` removes anything. It takes four steps:
    ```toml
    # cleanup.toml
    [scan]
-   exclude = ["Development/emsdk"]   # installed toolchains that look like projects
+   exclude = ["Development/archive"]   # directories that must never be scanned
 
    [safety]
    allowed_roots = ['D:\Data\Projects']
@@ -174,9 +174,21 @@ A directory needs an owning project *and* evidence of generated content; a name 
 if anything inside it is Git metadata, explicitly excluded, unreadable, or on another filesystem.
 Links, junctions and other directory reparse points are never followed.
 
-Classification does not guarantee that a directory can be rebuilt. Review the plan: checked-out
-SDKs (for example emsdk or vcpkg) look like projects and may need their `node_modules`. Use
-`--exclude` for those.
+Some SDK checkouts are recognized by the files their tools write:
+
+- **vcpkg** (`.vcpkg-root`): `downloads`, `buildtrees` and `packages`. `installed` is kept, because
+  packages installed in classic mode are not recorded anywhere else. In manifest mode,
+  `vcpkg_installed` beside a project's `vcpkg.json` is an artifact.
+- **Emscripten SDK** (`emsdk_manifest.json`): `downloads` and every component that `emsdk install`
+  marked with `.emsdk_version` (`upstream`, `node/<version>`, `python/<version>`). Your own files in
+  the checkout are not touched, and a component built from a Git checkout is protected.
+- **CMake builds whose sources are elsewhere** (for example `glfw-3.3.7/build` beside a moved `src`):
+  the directory holding the build tree becomes a C/C++ project with the marker
+  `build/CMakeCache.txt`, so its `.clearcode` policy decides about the build.
+
+Classification does not guarantee that a directory can be rebuilt; `emsdk install` or `vcpkg install`
+has to download everything again. Review the plan, and use `--exclude` or `exclude_artifacts = false`
+for anything you want to keep.
 
 Sizes are logical file lengths, and hard links are counted once per entry, so the space actually
 used on disk can differ.

@@ -520,9 +520,20 @@ mod exclusions {
             "/\\{curly\\}/target/**\n/app \\[1\\]/node_modules/**\n/c/target/**\n\
              /x.y+(z)^$!#;/node_modules/**\n/über/node_modules/**\n"
         );
-        // Rclone itself, if installed, lists exactly the files that are not artifacts.
+        let excluded = [
+            "{curly}/target/",
+            "app [1]/node_modules/",
+            "c/target/",
+            "x.y+(z)^$!#;/node_modules/",
+            "über/node_modules/",
+        ];
+        assert_rclone_skips_only(&fixture, &list, &excluded);
+    }
+
+    /// Rclone itself, if installed, lists exactly the files outside the excluded directories.
+    fn assert_rclone_skips_only(fixture: &Fixture, list: &str, excluded: &[&str]) {
         let file = fixture.outside().join("exclusions.txt");
-        fs::write(&file, &list).expect("list");
+        fs::write(&file, list).expect("list");
         let Ok(output) = std::process::Command::new("rclone")
             .args(["lsf", "-R", "--files-only", "--exclude-from"])
             .arg(&file)
@@ -540,13 +551,6 @@ mod exclusions {
         assert!(output.status.success(), "{}", stderr(&output));
         let mut listed: Vec<_> = stdout(&output).lines().map(str::to_owned).collect();
         listed.sort();
-        let excluded = [
-            "{curly}/target/",
-            "app [1]/node_modules/",
-            "c/target/",
-            "x.y+(z)^$!#;/node_modules/",
-            "über/node_modules/",
-        ];
         let mut expected: Vec<_> = fixture
             .files()
             .into_iter()
@@ -554,6 +558,77 @@ mod exclusions {
             .collect();
         expected.sort();
         assert_eq!(listed, expected);
+    }
+
+    /// The layouts that a real backup included although exclusions were applied.
+    const REGENERABLE: &[&str] = &[
+        "godg/frontend/package.json",
+        "godg/frontend/svelte.config.js",
+        "godg/frontend/src/routes/+page.svelte",
+        "godg/frontend/.svelte-kit/ambient.d.ts",
+        "godg/frontend/.svelte-kit/generated/client/app.js",
+        "godg/frontend/.svelte-kit/output/client/_app/version.json",
+        "godg/frontend/.svelte-kit/output/server/index.js",
+        // Out-of-source build of a library whose sources were moved into `src` later.
+        "glfw-3.3.7/src/CMakeLists.txt",
+        "glfw-3.3.7/src/src/CMakeLists.txt",
+        "glfw-3.3.7/build/CMakeCache.txt",
+        "glfw-3.3.7/build/CMakeFiles/3.22.2/CMakeSystem.cmake",
+        "glfw-3.3.7/build/GLFW.sln",
+        "glfw-3.3.7/build/ALL_BUILD.vcxproj",
+        "glfw-3.3.7/build/examples/splitview.dir/Debug/vc143.pdb",
+        "glfw-3.3.7/glfw-3.3.7.bin.WIN64/lib-vc2022/glfw3.lib",
+        "cpp/vcpkg/.vcpkg-root",
+        "cpp/vcpkg/ports/glfw3/vcpkg.json",
+        "cpp/vcpkg/ports/glfw3/portfile.cmake",
+        "cpp/vcpkg/installed/vcpkg/status",
+        "cpp/vcpkg/downloads/cmake-3.22.2-windows-i386.zip",
+        "cpp/vcpkg/downloads/tools/cmake-3.22.2-windows/share/Modules/CMakeLists.txt",
+        "cpp/vcpkg/buildtrees/glfw3/config-x64-windows-out.log",
+        "cpp/vcpkg/buildtrees/glfw3/x64-windows-dbg/CMakeCache.txt",
+        "cpp/vcpkg/buildtrees/glfw3/x64-windows-dbg/CMakeFiles/x",
+        "cpp/vcpkg/packages/glfw3_x64-windows/BUILD_INFO",
+        "cpp/vcpkg/helloworld/CMakeLists.txt",
+        "cpp/vcpkg/helloworld/main.cpp",
+        "emsdk/emsdk_manifest.json",
+        "emsdk/emsdk.py",
+        "emsdk/upstream/.emsdk_version",
+        "emsdk/upstream/emscripten/package.json",
+        "emsdk/upstream/emscripten/node_modules/acorn/package.json",
+        "emsdk/upstream/bin/clang.exe",
+        "emsdk/node/22.16.0_64bit/.emsdk_version",
+        "emsdk/node/22.16.0_64bit/bin/node.exe",
+        "emsdk/downloads/node-v22.16.0-win-x64.zip",
+        "emsdk/example/CMakeLists.txt",
+        "emsdk/example/main.cpp",
+        "emsdk/scripts/update.py",
+    ];
+
+    #[test]
+    fn sdk_caches_and_build_output_are_excluded_but_sources_are_not() {
+        let fixture = Fixture::new(REGENERABLE);
+        let list = export(&fixture, &[]);
+        let excluded = [
+            "cpp/vcpkg/buildtrees/",
+            "cpp/vcpkg/downloads/",
+            "cpp/vcpkg/packages/",
+            "emsdk/downloads/",
+            "emsdk/node/22.16.0_64bit/",
+            "emsdk/upstream/",
+            "glfw-3.3.7/build/",
+            "godg/frontend/.svelte-kit/",
+        ];
+        let lines: Vec<_> = excluded.iter().map(|dir| format!("/{dir}**\n")).collect();
+        assert_eq!(list, lines.concat());
+        assert_rclone_skips_only(&fixture, &list, &excluded);
+
+        // Explicit keep rules still win: a project policy and a configured exclusion.
+        fixture.policy(&["glfw-3.3.7", "cpp/vcpkg"], "exclude_artifacts = false\n");
+        let list = export(&fixture, &["--exclude", "emsdk/upstream"]);
+        assert_eq!(
+            list,
+            "/emsdk/downloads/**\n/emsdk/node/22.16.0_64bit/**\n/godg/frontend/.svelte-kit/**\n"
+        );
     }
 
     #[cfg(unix)]

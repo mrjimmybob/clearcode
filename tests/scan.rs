@@ -43,6 +43,17 @@ fn every_technology_has_positive_candidates() {
             &["package.json", "node_modules/a/package.json", ".turbo/turbo-build.log"],
             &[".turbo", "node_modules"],
         ),
+        (
+            "javascript",
+            &[
+                "package.json",
+                "svelte.config.js",
+                ".svelte-kit/generated/client/app.js",
+                ".svelte-kit/output/server/index.js",
+                ".svelte-kit/tsconfig.json",
+            ],
+            &[".svelte-kit"],
+        ),
         ("nextjs", &["package.json", "next.config.mjs", ".next/BUILD_ID"], &[".next"]),
         (
             "nextjs",
@@ -68,6 +79,38 @@ fn every_technology_has_positive_candidates() {
             &["cmake-build-debug", "out/x64"],
         ),
         ("cpp", &["CMakeLists.txt", "CMakeCache.txt", "CMakeFiles/x"], &["CMakeFiles"]),
+        (
+            "cpp",
+            &[
+                ".vcpkg-root",
+                "ports/zlib/vcpkg.json",
+                "installed/vcpkg/status",
+                "downloads/tools/cmake-3.22.2-windows/share/Modules/CMakeLists.txt",
+                "buildtrees/zlib/install-x64-windows-rel-out.log",
+                "packages/zlib_x64-windows/BUILD_INFO",
+            ],
+            &["buildtrees", "downloads", "packages"],
+        ),
+        ("cpp", &[".vcpkg-root", "downloads/zlib-1.3.tar.gz"], &["downloads"]),
+        (
+            "cpp",
+            &["CMakeLists.txt", "vcpkg.json", "vcpkg_installed/vcpkg/status"],
+            &["vcpkg_installed"],
+        ),
+        (
+            "cpp",
+            &[
+                "emsdk_manifest.json",
+                "upstream/.emsdk_version",
+                "upstream/emscripten/package.json",
+                "python/3.13.3_64bit/.emsdk_version",
+                "python/3.13.3_64bit/Lib/setup.py",
+                "downloads/python-3.13.3.zip",
+                "scripts/update.py",
+                "test/test.py",
+            ],
+            &["downloads", "python/3.13.3_64bit", "upstream"],
+        ),
         ("maven", &["pom.xml", "target/maven-status/x"], &["target"]),
         (
             "gradle",
@@ -124,7 +167,18 @@ fn every_marker_is_detected() {
         ("dotnet", &["a.csproj", "a.fsproj", "a.vbproj", "a.sln", "a.slnx"][..]),
         ("rust", &["Cargo.toml"]),
         ("javascript", &["package.json"]),
-        ("cpp", &["CMakeLists.txt", "CMakePresets.json", "a.vcxproj", "Makefile", "makefile"]),
+        (
+            "cpp",
+            &[
+                "CMakeLists.txt",
+                "CMakePresets.json",
+                "a.vcxproj",
+                "Makefile",
+                "makefile",
+                ".vcpkg-root",
+                "emsdk_manifest.json",
+            ],
+        ),
         ("maven", &["pom.xml"]),
         ("gradle", &["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]),
         ("python", &["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile"]),
@@ -167,12 +221,100 @@ fn directories_without_evidence_are_preserved() {
         &["stack.yaml", ".stack-work/notes", "dist-newstyle/notes"],
         &["build.zig", "zig-cache/notes", "zig-out/notes"],
         &["gleam.toml", "build/notes"],
+        &["package.json", ".svelte-kit/notes", ".svelte-kit/generated/x"],
+        // vcpkg and emsdk directory names mean nothing outside their own checkouts.
+        &["CMakeLists.txt", "downloads/a.zip", "buildtrees/a/x.log", "packages/p/BUILD_INFO"],
+        &[
+            ".vcpkg-root",
+            "downloads/notes",
+            "buildtrees/a/b",
+            "packages/p/x",
+            "installed/vcpkg/status",
+        ],
+        &["package.json", "vcpkg.json", "vcpkg_installed/vcpkg/status"],
+        &["CMakeLists.txt", "vcpkg.json", "vcpkg_installed/x64-windows/include/a.h"],
+        &["emsdk_manifest.json", "downloads/notes", "scripts/a.py", "upstream/bin/clang"],
+        &["package.json", "upstream/.emsdk_version", "downloads/a.zip"],
+        &["emsdk_manifest.json", "a/b/c/.emsdk_version"],
+        // Only a complete out-of-source build tree is enough.
+        &["notes/build/CMakeCache.txt", "notes/build/x"],
         // Artifact layouts that no project owns.
         &["target/CACHEDIR.TAG", "obj/project.assets.json", "__pycache__/a.pyc"],
     ] {
         let fixture = Fixture::new(files);
         assert_eq!(fixture.candidates(&[]), [""; 0], "{files:?}");
     }
+}
+
+#[test]
+fn cmake_builds_without_a_cmake_project_above_them_are_owned_by_their_parent() {
+    let fixture = Fixture::new(&[
+        // A library whose sources moved into `src` after it was built.
+        "glfw-3.3.7/src/CMakeLists.txt",
+        "glfw-3.3.7/build/CMakeCache.txt",
+        "glfw-3.3.7/build/CMakeFiles/x",
+        "glfw-3.3.7/build/GLFW.sln",
+        "glfw-3.3.7/build/examples/splitview.dir/Debug/vc143.pdb",
+        "glfw-3.3.7/glfw-3.3.7.bin.WIN64/lib/glfw3.lib",
+        // A native build inside a project of another technology.
+        "app/package.json",
+        "app/native-build/CMakeCache.txt",
+        "app/native-build/CMakeFiles/x",
+        // Third-party code below a CMake project already belongs to that project.
+        "game/CMakeLists.txt",
+        "game/third_party/glfw/include/glfw.h",
+        "game/third_party/glfw/build/CMakeCache.txt",
+        "game/third_party/glfw/build/CMakeFiles/x",
+    ]);
+    let report = fixture.scan(&[]);
+    assert_eq!(
+        fixture.relative(&report, "candidates"),
+        ["app/native-build", "game/third_party/glfw/build", "glfw-3.3.7/build"]
+    );
+    assert_eq!(
+        fixture.relative(&report, "projects"),
+        ["app", "game", "glfw-3.3.7", "glfw-3.3.7/src"]
+    );
+    let projects = report["projects"].as_array().expect("projects");
+    assert_eq!(
+        projects[0]["markers"],
+        serde_json::json!(["native-build/CMakeCache.txt", "package.json"])
+    );
+    assert_eq!(projects[2]["markers"], serde_json::json!(["build/CMakeCache.txt"]));
+    let owners: Vec<_> = report["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .map(|c| &c["project"])
+        .collect();
+    assert_eq!(owners, [&projects[0]["path"], &projects[1]["path"], &projects[2]["path"]]);
+}
+
+#[test]
+fn emsdk_components_are_told_apart_from_user_files() {
+    let fixture = Fixture::new(&[
+        "emsdk/emsdk_manifest.json",
+        "emsdk/upstream/.emsdk_version",
+        "emsdk/upstream/emscripten/package.json",
+        "emsdk/upstream/emscripten/node_modules/a/package.json",
+        "emsdk/node/22.16.0_64bit/.emsdk_version",
+        // A component built from a Git checkout may hold the user's own changes.
+        "emsdk/llvm/git/.emsdk_version",
+        "emsdk/llvm/git/.git/HEAD",
+        "emsdk/example/CMakeLists.txt",
+        "emsdk/example/build/CMakeCache.txt",
+        "emsdk/example/build/CMakeFiles/x",
+    ]);
+    let report = fixture.scan(&[]);
+    assert_eq!(
+        fixture.relative(&report, "candidates"),
+        ["emsdk/example/build", "emsdk/node/22.16.0_64bit", "emsdk/upstream"]
+    );
+    assert_eq!(fixture.relative(&report, "projects"), ["emsdk", "emsdk/example"]);
+    let protected = skip_messages(&report, "protected");
+    assert_eq!(protected, ["not a candidate: '.git' inside it is Git metadata"]);
+    // An explicit exclusion keeps the whole SDK out of the scan.
+    assert_eq!(fixture.candidates(&["--exclude", "emsdk"]), [""; 0]);
 }
 
 #[test]
